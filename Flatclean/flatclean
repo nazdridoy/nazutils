@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 nazDridoy
+# SPDX-License-Identifier: MIT
+
+# Scans ~/.var/app/ for orphaned Flatpak data directories (apps that are no
+# longer installed) and removes selected leftovers interactively via fzf.
+# Requires: flatpak, fzf
+
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+VERSION="1.0.0"
+VAR_APP="${HOME}/.var/app"
+
+# ── ANSI colours ───────────────────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+# ── Help ───────────────────────────────────────────────────────────────────────
+_usage() {
+    cat <<EOF
+$(echo -e "${CYAN}${BOLD}${SCRIPT_NAME}${RESET} ${CYAN}v${VERSION}${RESET} - Flatpak leftover data cleaner")
+
+$(echo -e "${YELLOW}Usage:${RESET}  ${SCRIPT_NAME} [options]")
+
+$(echo -e "${YELLOW}Options:${RESET}")
+  $(echo -e "${BOLD}-n, --dry-run${RESET}")   List orphaned directories and sizes without deleting
+  $(echo -e "${BOLD}-V, --version${RESET}")   Print version and exit
+  $(echo -e "${BOLD}-h, --help${RESET}")      Show this help message and exit
+
+$(echo -e "${YELLOW}Description:${RESET}")
+  Scans ${VAR_APP}/ for directories whose app ID is no longer
+  installed as a Flatpak. Opens an fzf multi-select menu to let you
+  choose which leftovers to remove, shows disk usage in the preview
+  pane, and asks for confirmation before deleting anything.
+
+$(echo -e "${YELLOW}Examples:${RESET}")
+  ${SCRIPT_NAME}            # Interactive cleanup
+  ${SCRIPT_NAME} --dry-run  # Preview orphans without deleting
+EOF
+}
+
+# ── Argument parsing ───────────────────────────────────────────────────────────
+DRY_RUN=0
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)
+            _usage
+            exit 0
+            ;;
+        -V|--version)
+            echo "${SCRIPT_NAME} ${VERSION}"
+            exit 0
+            ;;
+        -n|--dry-run)
+            DRY_RUN=1
+            ;;
+        *)
+            echo -e "${RED}✗ Unknown option '${BOLD}${arg}${RESET}${RED}'. Run ${BOLD}${SCRIPT_NAME} --help${RESET}${RED} for usage.${RESET}" >&2
+            exit 1
+            ;;
+    esac
+done
+
+# ── Dependency checks ──────────────────────────────────────────────────────────
+if ! command -v flatpak &>/dev/null; then
+    echo -e "${RED}✗ flatpak not found. Install the flatpak package.${RESET}" >&2
+    exit 1
+fi
+
+if ! command -v fzf &>/dev/null; then
+    echo -e "${RED}✗ fzf not found. Install fzf.${RESET}" >&2
+    exit 1
+fi
+
+# ── Scan for orphans ───────────────────────────────────────────────────────────
+if [[ ! -d "${VAR_APP}" ]]; then
+    echo -e "${YELLOW}⚠ Directory ${BOLD}${VAR_APP}${RESET}${YELLOW} does not exist. Nothing to scan.${RESET}"
+    exit 0
+fi
+
+echo -e "${CYAN}${BOLD}Scanning ${VAR_APP}/ for orphaned data…${RESET}"
+
+mapfile -t orphans < <(
+    for dir in "${VAR_APP}"/*/; do
+        [[ -d "$dir" ]] || continue
+        app_id="${dir%/}"
+        app_id="${app_id##*/}"
+        if ! flatpak info "$app_id" &>/dev/null; then
+            echo "$dir"
+        fi
+    done
+)
+
+if (( ${#orphans[@]} == 0 )); then
+    echo -e "${GREEN}✔ No orphaned Flatpak data found. Everything is clean.${RESET}"
+    exit 0
+fi
+
+_plural=$(( ${#orphans[@]} == 1 ? 0 : 1 ))
+(( _plural )) && _word="ies" || _word="y"
+echo -e "${YELLOW}Found ${BOLD}${#orphans[@]}${RESET}${YELLOW} orphaned director${_word}.${RESET}"
+echo
+
+# ── Dry-run mode ───────────────────────────────────────────────────────────────
+if (( DRY_RUN )); then
+    echo -e "${CYAN}${BOLD}Dry-run: no files will be deleted.${RESET}"
+    for dir in "${orphans[@]}"; do
+        size=$(du -sh "$dir" 2>/dev/null | cut -f1)
+        printf "  ${BOLD}%-10s${RESET}  %s\n" "$size" "$dir"
+    done
+    echo
+    echo -e "${YELLOW}Run without ${BOLD}--dry-run${RESET}${YELLOW} to select and remove interactively.${RESET}"
+    exit 0
+fi
+
+# ── fzf selection ─────────────────────────────────────────────────────────────
+mapfile -t selected < <(
+    printf '%s\n' "${orphans[@]}" | fzf \
+        --multi \
+        --height=80% \
+        --border=rounded \
+        --prompt='  Remove > ' \
+        --header=$'TAB = select/deselect  ·  ENTER = confirm  ·  ESC = cancel\n' \
+        --preview='echo "── Disk usage ──────────────────────"; du -sh {} 2>/dev/null; echo; echo "── Contents ────────────────────────"; ls -1 {} 2>/dev/null | head -30' \
+        --preview-window='right:40%:wrap' \
+        --color='header:italic:yellow,border:cyan,prompt:cyan,pointer:green'
+)
+
+if (( ${#selected[@]} == 0 )); then
+    echo -e "${YELLOW}Nothing selected. Exiting.${RESET}"
+    exit 0
+fi
+
+# ── Confirmation ───────────────────────────────────────────────────────────────
+(( ${#selected[@]} == 1 )) && _s="" || _s="s"
+echo -e "${BOLD}Selected for removal (${#selected[@]} item${_s}):${RESET}"
+total_size=0
+for dir in "${selected[@]}"; do
+    size=$(du -sh "$dir" 2>/dev/null | cut -f1)
+    bytes=$(du -sb "$dir" 2>/dev/null | cut -f1 || echo 0)
+    total_size=$(( total_size + bytes ))
+    printf "  ${RED}%-10s${RESET}  %s\n" "$size" "$dir"
+done
+
+# Human-readable total
+if (( total_size >= 1073741824 )); then
+    human_total="$(awk "BEGIN { printf \"%.1fG\", ${total_size}/1073741824 }")"
+elif (( total_size >= 1048576 )); then
+    human_total="$(awk "BEGIN { printf \"%.1fM\", ${total_size}/1048576 }")"
+elif (( total_size >= 1024 )); then
+    human_total="$(awk "BEGIN { printf \"%.1fK\", ${total_size}/1024 }")"
+else
+    human_total="${total_size}B"
+fi
+
+echo
+echo -e "  ${BOLD}Total:${RESET} ${human_total}"
+echo
+echo -en "${BOLD}Permanently delete selected data? [y/N] ${RESET}"
+read -r answer
+
+if [[ ! "$answer" =~ ^[yY]$ ]]; then
+    echo -e "${CYAN}ℹ Cancelled. Nothing was deleted.${RESET}"
+    exit 0
+fi
+
+# ── Deletion ───────────────────────────────────────────────────────────────────
+echo
+ok=0
+fail=0
+
+for dir in "${selected[@]}"; do
+    if rm -rf -- "$dir"; then
+        echo -e "${GREEN}✔ Removed:${RESET} $dir"
+        ok=$(( ok + 1 ))
+    else
+        echo -e "${RED}✗ Failed:${RESET}  $dir" >&2
+        fail=$(( fail + 1 ))
+    fi
+done
+
+echo
+if (( fail > 0 )); then
+    echo -e "${GREEN}✔ ${ok} removed${RESET}${RED}, ${fail} failed${RESET}. Freed ≈ ${human_total}."
+else
+    (( ok == 1 )) && _ow="y" || _ow="ies"
+    echo -e "${GREEN}✔ Cleanup complete. ${ok} director${_ow} removed, ≈ ${human_total} freed.${RESET}"
+fi
