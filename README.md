@@ -18,6 +18,7 @@ Each utility is self-contained in its own directory with a dedicated `README.md`
 | **`curator`** | [`curator/`](./curator) | Python | Audits, lints, visualizes, and triages local video course libraries with AI-assisted staging. |
 | **`tweesplitter`** | [`Tweesplitter/`](./Tweesplitter) | Python | Splits monolithic Twine Twee files into modular folders and generates `.twee-config.yml` macro definitions. |
 | **`qemu-top`** | [`Qemutop/`](./Qemutop) | Python | htop-style live resource monitor for QEMU/KVM virtual machines discovering VMs directly from `/proc`. |
+| **`renpy-flow-map`** | [`Renpyflowmap/`](./Renpyflowmap) | Ren'Py | Real-time console tracing and flow mapping for Ren'Py visual novels (scenes, choices, branches, variables). |
 | **`base64imgbank`** | [`Base64imgbank/`](./Base64imgbank) | Bash | Extracts inline base64 images from Markdown files to a separate image bank note, replacing them with clean Obsidian-style backlinks. |
 | **`fontstyle`** | [`Fontest/`](./Fontest) | Bash | Displays a colorized terminal test pattern checking ANSI escape sequences (bold, italic, colors, etc.). |
 | **`fontsymbols`** | [`Fontest/`](./Fontest) | Bash | Renders a table preview of various Nerd Fonts icon ranges to check glyph compatibility and boundary clipping. |
