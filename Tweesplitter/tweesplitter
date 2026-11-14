@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 nazDridoy
+# SPDX-License-Identifier: MIT
+"""
+tweesplitter
+================================
+Split, organize, and configure Twine Twee files into structured modular directories.
+
+Run  ./tweesplitter --help  for full usage.
+"""
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+SPECIAL_TITLES = {
+    "PassageDone", "PassageFooter", "PassageHeader", "PassageReady",
+    "StoryBanner", "StoryCaption", "StoryDisplayTitle", "StoryInit",
+    "StoryMenu", "StorySubtitle"
+}
+STORY_DATA_TITLES = {"StoryData", "StoryTitle"}
+
+def sanitize_filename(name: str) -> str:
+    clean = re.sub(r'[<>:"/\\|?*]', '_', name).strip()
+    return clean or "untitled"
+
+def detect_story_format(output_dir: Path, default: str = "sugarcube-2") -> str:
+    """Detect Twine story format from StoryData passage, e.g. sugarcube-2, harlowe-3."""
+    for storydata_file in output_dir.rglob("StoryData*.twee"):
+        try:
+            text = storydata_file.read_text(encoding="utf-8", errors="ignore")
+            json_match = re.search(r"\{[\s\S]*\}", text)
+            if json_match:
+                data = json.loads(json_match.group(0))
+                fmt = str(data.get("format", "")).lower()
+                if "sugarcube" in fmt:
+                    return "sugarcube-2"
+                elif "harlowe" in fmt:
+                    return "harlowe-3"
+                elif "chapbook" in fmt:
+                    return "chapbook-2"
+                elif "snowman" in fmt:
+                    return "snowman-2"
+        except Exception:
+            pass
+    return default
+
+def extract_js_macros(js_text: str) -> list[tuple[str, bool, list[str]]]:
+    """Accurately extract Macro.add definitions, detecting container status and intermediate child tags.
+    Handles comments, regex literals, template strings, and object scope depth so that internal
+    handler code does not cause false positives."""
+    results = []
+    for m in re.finditer(r"Macro\.add\s*\(", js_text):
+        start = m.end()
+        pos = start
+        parens = 1
+        braces = 0
+        depth1_text = []
+
+        while pos < len(js_text) and parens > 0:
+            ch = js_text[pos]
+
+            # Line comment
+            if ch == "/" and pos + 1 < len(js_text) and js_text[pos + 1] == "/":
+                next_nl = js_text.find("\n", pos)
+                pos = next_nl if next_nl != -1 else len(js_text)
+                continue
+            # Block comment
+            if ch == "/" and pos + 1 < len(js_text) and js_text[pos + 1] == "*":
+                next_end = js_text.find("*/", pos + 2)
+                pos = next_end + 2 if next_end != -1 else len(js_text)
+                continue
+            # String literals
+            if ch in ("\x27", "\"", "`"):
+                quote = ch
+                str_start = pos
+                pos += 1
+                while pos < len(js_text):
+                    if js_text[pos] == "\\":
+                        pos += 2
+                        continue
+                    if js_text[pos] == quote:
+                        pos += 1
+                        break
+                    pos += 1
+                if braces == 1:
+                    depth1_text.append(js_text[str_start:pos])
+                continue
+            # Regex literals
+            if ch == "/":
+                prev = pos - 1
+                while prev >= start and js_text[prev].isspace():
+                    prev -= 1
+                if prev >= start and js_text[prev] in "(,=:[!&|?{;":
+                    pos += 1
+                    in_class = False
+                    while pos < len(js_text):
+                        if js_text[pos] == "\\":
+                            pos += 2
+                            continue
+                        if js_text[pos] == "[":
+                            in_class = True
+                        elif js_text[pos] == "]" and in_class:
+                            in_class = False
+                        elif js_text[pos] == "/" and not in_class:
+                            pos += 1
+                            while pos < len(js_text) and js_text[pos].isalnum():
+                                pos += 1
+                            break
+                        pos += 1
+                    continue
+
+            if ch == "(":
+                parens += 1
+            elif ch == ")":
+                parens -= 1
+                if parens == 0:
+                    break
+            elif ch == "{":
+                braces += 1
+            elif ch == "}":
+                braces -= 1
+            elif braces == 1:
+                depth1_text.append(ch)
+
+            pos += 1
+
+        top_props = "".join(depth1_text)
+        first_arg = js_text[start:pos].split("{")[0]
+        names = [n.group(2) for n in re.finditer(r"([\x27\"])(.*?)\1", first_arg)]
+
+        tags_match = re.search(r"\btags\s*:\s*(\[[^\]]*\]|null|true)", top_props)
+        is_container = bool(tags_match)
+        child_tags = []
+        if tags_match and tags_match.group(1) not in ("null", "true"):
+            child_tags = [t.group(2) for t in re.finditer(r"([\x27\"])(.*?)\1", tags_match.group(1))]
+
+        for name in names:
+            results.append((name, is_container, child_tags))
+    return results
+
+def generate_twee_config(output_dir: Path, config_path: Path) -> int:
+    macros: dict[str, dict] = {}
+    story_format = detect_story_format(output_dir)
+
+    # 1. Scan StoryScripts/*.js for Macro.add(...)
+    scripts_dir = output_dir / "StoryScripts"
+    if scripts_dir.exists():
+        for js_file in scripts_dir.glob("*.js"):
+            text = js_file.read_text(encoding="utf-8", errors="ignore")
+            for name, is_container, child_tags in extract_js_macros(text):
+                if name not in macros:
+                    macros[name] = {"name": name}
+                if is_container:
+                    macros[name]["container"] = True
+                if child_tags:
+                    macros[name]["children"] = child_tags
+                for child in child_tags:
+                    if child not in macros:
+                        macros[child] = {"name": child}
+                    parents = macros[child].get("parents", [])
+                    if name not in parents:
+                        parents.append(name)
+                    macros[child]["parents"] = parents
+
+    # 2. Scan all .twee files for <<widget "name" [container]>>
+    for twee_file in output_dir.rglob("*.twee"):
+        text = twee_file.read_text(encoding="utf-8", errors="ignore")
+        for match in re.finditer(r"<<widget\s+(?:[\x27\"]([^\x27\"]+)[\x27\"]|([^\s>]+))(\s+container)?\s*>>([\s\S]*?)<</widget>>", text):
+            w_name = (match.group(1) or match.group(2) or "").strip()
+            # SugarCube container widgets are declared with `container` keyword or use `_contents`
+            is_container = bool(match.group(3)) or ("_contents" in match.group(4)) or ("<<contents>>" in match.group(4))
+            if w_name:
+                if w_name not in macros:
+                    macros[w_name] = {"name": w_name}
+                if is_container:
+                    macros[w_name]["container"] = True
+
+    # 3. Safety check: any macro closed with <</macroName>> in twee files must be marked container
+    for twee_file in output_dir.rglob("*.twee"):
+        text = twee_file.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r"<</\s*([A-Za-z0-9_-]+)\s*>>", text):
+            closing_name = m.group(1)
+            if closing_name in macros:
+                macros[closing_name]["container"] = True
+
+    lines = [f"{story_format}:", "  macros:"]
+    for name in sorted(macros):
+        m_data = macros[name]
+        lines.append(f"    {name}:")
+        lines.append(f"      name: {name}")
+        if m_data.get("container"):
+            lines.append("      container: true")
+        if m_data.get("children"):
+            lines.append("      children:")
+            for ch in m_data["children"]:
+                lines.append(f"        - {ch}")
+        if m_data.get("parents"):
+            lines.append("      parents:")
+            for p in m_data["parents"]:
+                lines.append(f"        - {p}")
+
+    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return len(macros)
+
+def beautify_twee(content: str, indent_str: str = "    ") -> str:
+    """Format and indent minified single-line Twee passage text."""
+    # 1. Break after line breaks: <br>, <br/>, <hr>, <hr/>
+    s = re.sub(r"(<br\s*/?>|<hr\s*/?>)\s*", r"\1\n", content, flags=re.I)
+
+    # 2. Break before and after block macros
+    s = re.sub(r"\s*(<<(?:if|for|switch|timed|nobr|widget)\b[^>]*>>)\s*", r"\n\1\n", s)
+    s = re.sub(r"\s*(<<(?:elseif|else|case|default|then|finally)\b[^>]*>>)\s*", r"\n\1\n", s)
+    s = re.sub(r"\s*(<</(?:if|for|switch|timed|nobr|widget)>>)\s*", r"\n\1\n", s)
+
+    # 3. Break before and after block HTML elements
+    s = re.sub(r"\s*(<(?:table|tbody|thead|tfoot|tr|div)\b[^>]*>)\s*", r"\n\1\n", s, flags=re.I)
+    s = re.sub(r"\s*(</(?:table|tbody|thead|tfoot|tr|div)>)\s*", r"\n\1\n", s, flags=re.I)
+
+    # 4. Break after standalone comments /* ... */ and /% ... %/
+    s = re.sub(r"(/\*[\s\S]*?\*/|/%[\s\S]*?%/)\s*", r"\1\n", s)
+
+    # 5. Break before standalone <<set ...>> when preceding text is a tag or comment
+    s = re.sub(r"(\n|>>)\s*(<<set\b[^>]*>>)", r"\1\n\2\n", s)
+
+    lines = [line.strip() for line in s.splitlines() if line.strip()]
+    formatted = []
+    level = 0
+
+    OPENERS = re.compile(r"^<<(?:if|for|switch|timed|nobr|widget)\b", re.I)
+    BRANCHES = re.compile(r"^<<(?:elseif|else|case|default|then|finally)\b", re.I)
+    CLOSERS = re.compile(r"^<</(?:if|for|switch|timed|nobr|widget)>>", re.I)
+
+    HTML_OPEN = re.compile(r"^<(?:table|tbody|thead|tfoot|tr|div)\b[^>]*>$", re.I)
+    HTML_CLOSE = re.compile(r"^</(?:table|tbody|thead|tfoot|tr|div)>$", re.I)
+
+    for line in lines:
+        if CLOSERS.match(line) or HTML_CLOSE.match(line):
+            level = max(0, level - 1)
+            formatted.append((indent_str * level) + line)
+        elif BRANCHES.match(line):
+            b_level = max(0, level - 1)
+            formatted.append((indent_str * b_level) + line)
+        else:
+            formatted.append((indent_str * level) + line)
+            if OPENERS.match(line) or HTML_OPEN.match(line):
+                level += 1
+
+    return "\n".join(formatted)
+
+def beautify_css(content: str, indent_str: str = "    ") -> str:
+    """Format minified CSS stylesheets."""
+    s = re.sub(r"\s*\{\s*", " {\n", content)
+    s = re.sub(r";\s*", ";\n", s)
+    s = re.sub(r"\s*\}\s*", "\n}\n", s)
+    lines = [line.strip() for line in s.splitlines() if line.strip()]
+    formatted = []
+    level = 0
+    for line in lines:
+        if line.endswith("}"):
+            level = max(0, level - 1)
+            formatted.append((indent_str * level) + line)
+        else:
+            formatted.append((indent_str * level) + line)
+            if line.endswith("{"):
+                level += 1
+    return "\n".join(formatted) + "\n"
+
+def beautify_js(content: str) -> str:
+    """Format minified JavaScript code using clang-format if available."""
+    if shutil.which("clang-format"):
+        try:
+            res = subprocess.run(
+                ["clang-format", "--assume-filename=script.js"],
+                input=content,
+                capture_output=True,
+                text=True,
+                check=True
+            )
+            return res.stdout
+        except Exception:
+            pass
+    return content
+
+def unpack_bundled_code(
+    body: str,
+    target_dir: Path,
+    comment_pattern: re.Pattern,
+    default_filename: str,
+    default_ext: str,
+    beautify_fn,
+    beautify: bool
+) -> list[Path]:
+    """Unpack bundled user scripts or stylesheets if twine-user-* comments are present.
+    Preserves exact original file names and orders them with zero-padded numeric prefixes so
+    compilers (like Tweego) load them in the exact same dependency sequence.
+    If no markers are found, falls back safely to writing a single file."""
+    matches = list(comment_pattern.finditer(body))
+    if not matches:
+        out_body = beautify_fn(body) if beautify else body
+        file_path = target_dir / f"{default_filename}{default_ext}"
+        file_path.write_text(f"{out_body}\n", encoding="utf-8")
+        return [file_path]
+
+    digits = max(3, len(str(len(matches))))
+    created_files = []
+
+    # Check for any code before the first marker
+    first_start = matches[0].start()
+    if first_start > 0:
+        prelude = body[:first_start].strip()
+        if prelude:
+            out_body = beautify_fn(prelude) if beautify else prelude
+            p_path = target_dir / f"{'0'*digits}_prelude{default_ext}"
+            p_path.write_text(f"{out_body}\n", encoding="utf-8")
+            created_files.append(p_path)
+
+    for i, m in enumerate(matches):
+        try:
+            num = int(m.group(1))
+        except ValueError:
+            num = i + 1
+        raw_name = m.group(2).strip()
+        clean_name = sanitize_filename(raw_name)
+        if not clean_name.lower().endswith(default_ext.lower()):
+            clean_name = f"{clean_name}{default_ext}"
+
+        num_prefix = f"{num:0{digits}d}"
+        filename = f"{num_prefix}_{clean_name}"
+
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
+        code_chunk = body[start:end].strip()
+
+        out_body = beautify_fn(code_chunk) if beautify else code_chunk
+        file_path = target_dir / filename
+        file_path.write_text(f"{out_body}\n", encoding="utf-8")
+        created_files.append(file_path)
+
+    return created_files
+
+def split_twee(input_path: Path, output_dir: Path, beautify: bool = False) -> None:
+    content = input_path.read_text(encoding="utf-8")
+    raw_passages = re.split(r"(?m)^:: ", content)
+
+    seen_names: dict[str, int] = {}
+
+    for raw in raw_passages:
+        if not raw.strip():
+            continue
+
+        lines = raw.splitlines()
+        header = lines[0].strip()
+        body = "\n".join(lines[1:]).strip()
+
+        match = re.match(r"^(.*?)(?:\s+\[(.*?)\])?(?:\s+\{.*?\})?$", header)
+        title = match.group(1).strip() if match else header
+        tags = set(match.group(2).split()) if (match and match.group(2)) else set()
+
+        safe_name = sanitize_filename(title)
+
+        if "script" in tags:
+            target_dir = output_dir / "StoryScripts"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            SCRIPT_MARKER = re.compile(r"/\*\s*twine-user-script\s+#(\d+):\s*\"([^\"]+)\"\s*\*/")
+            unpack_bundled_code(
+                body=body,
+                target_dir=target_dir,
+                comment_pattern=SCRIPT_MARKER,
+                default_filename=safe_name,
+                default_ext=".js",
+                beautify_fn=beautify_js,
+                beautify=beautify
+            )
+            continue
+        elif "stylesheet" in tags:
+            target_dir = output_dir / "StyleSheet"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            STYLESHEET_MARKER = re.compile(r"/\*\s*twine-user-stylesheet\s+#(\d+):\s*\"([^\"]+)\"\s*\*/")
+            unpack_bundled_code(
+                body=body,
+                target_dir=target_dir,
+                comment_pattern=STYLESHEET_MARKER,
+                default_filename=safe_name,
+                default_ext=".css",
+                beautify_fn=beautify_css,
+                beautify=beautify
+            )
+            continue
+        elif "widget" in tags:
+            target_dir = output_dir / "Widgets"
+            ext = ".twee"
+            out_body = beautify_twee(body) if beautify else body
+            file_text = f":: {header}\n{out_body}\n"
+        elif title in SPECIAL_TITLES:
+            target_dir = output_dir / "SpecialPassages"
+            ext = ".twee"
+            out_body = beautify_twee(body) if beautify else body
+            file_text = f":: {header}\n{out_body}\n"
+        elif title in STORY_DATA_TITLES:
+            target_dir = output_dir / "StoryData"
+            ext = ".twee"
+            file_text = f":: {header}\n{body}\n"
+        else:
+            target_dir = output_dir / "Passages"
+            ext = ".twee"
+            out_body = beautify_twee(body) if beautify else body
+            file_text = f":: {header}\n{out_body}\n"
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        if safe_name in seen_names:
+            seen_names[safe_name] += 1
+            filename = f"{safe_name}_{seen_names[safe_name]}{ext}"
+        else:
+            seen_names[safe_name] = 0
+            filename = f"{safe_name}{ext}"
+
+        out_path = target_dir / filename
+        out_path.write_text(file_text, encoding="utf-8")
+
+    # Generate .twee-config.yml inside output_dir
+    config_file = output_dir / ".twee-config.yml"
+    macro_count = generate_twee_config(output_dir, config_file)
+    print(f"Generated '{config_file}' with {macro_count} custom macros/widgets.")
+
+    # Also sync .twee-config.yml to current workspace root if running from parent
+    cwd_config = Path.cwd() / ".twee-config.yml"
+    if cwd_config.resolve() != config_file.resolve():
+        cwd_config.write_text(config_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Split, organize, and configure Twine Twee files into structured modular directories.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Split test.twee into test/ directory (default)
+  ./%(prog)s test.twee
+
+  # Split into a custom output directory
+  ./%(prog)s test.twee output/
+
+  # Split and beautify minified single-line passages, HTML, CSS, and JS
+  ./%(prog)s test.twee output/ --beautify
+
+  # Only regenerate .twee-config.yml from an existing directory without re-splitting
+  ./%(prog)s --config-only output/
+"""
+    )
+    parser.add_argument(
+        "input_file",
+        nargs="?",
+        type=Path,
+        help="Path to the monolithic .twee file (or directory if using --config-only)"
+    )
+    parser.add_argument(
+        "output_dir",
+        nargs="?",
+        type=Path,
+        help="Directory to write split files (default: stem of input_file)"
+    )
+    parser.add_argument(
+        "-b", "--beautify",
+        action="store_true",
+        help="Format and beautify minified single-line passages, HTML, CSS, and JS"
+    )
+    parser.add_argument(
+        "--config-only",
+        action="store_true",
+        help="Only generate or regenerate .twee-config.yml from an existing output directory"
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}"
+    )
+
+    args = parser.parse_args()
+
+    if args.config_only:
+        target_dir = args.input_file or args.output_dir or Path("output")
+        if not target_dir.exists():
+            print(f"Error: Directory '{target_dir}' not found.")
+            sys.exit(1)
+        config_file = target_dir / ".twee-config.yml"
+        count = generate_twee_config(target_dir, config_file)
+        print(f"Regenerated '{config_file}' with {count} custom macros/widgets.")
+        cwd_config = Path.cwd() / ".twee-config.yml"
+        if cwd_config.resolve() != config_file.resolve():
+            cwd_config.write_text(config_file.read_text(encoding="utf-8"), encoding="utf-8")
+        sys.exit(0)
+
+    if not args.input_file:
+        parser.print_help()
+        sys.exit(0)
+
+    if not args.input_file.exists():
+        print(f"Error: File '{args.input_file}' not found.")
+        sys.exit(1)
+
+    out_folder = args.output_dir or Path(args.input_file.stem)
+
+    split_twee(args.input_file, out_folder, beautify=args.beautify)
+    mode_str = " (beautified)" if args.beautify else ""
+    print(f"Successfully split '{args.input_file}' into '{out_folder}/'{mode_str}")
+
+if __name__ == "__main__":
+    main()
+
