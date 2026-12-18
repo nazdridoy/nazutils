@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 nazDridoy
+# SPDX-License-Identifier: MIT
+"""
+webgame
+================================
+Serves a local HTML, JavaScript, or WebAssembly game on <folder>.localhost
+and opens it in your browser.
+
+Run  ./webgame --help  for full usage.
+"""
+import argparse
+import http.server
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote
+
+VERSION = "1.0.0"
+
+
+class ThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def sanitize_subdomain(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9-]+", "-", name.lower().replace("_", "-").replace(" ", "-"))
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    return slug or "game"
+
+
+def find_free_port(host: str, start_port: int, max_tries: int = 100) -> int:
+    for port in range(start_port, start_port + max_tries):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError(f"No free port found starting at {start_port}")
+
+
+def wait_until_listening(host: str, port: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.1):
+                return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def open_browser(url: str) -> None:
+    try:
+        subprocess.Popen(
+            ["xdg-open", url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        print("Note: 'xdg-open' not found; open the URL above manually.", file=sys.stderr)
+
+
+def make_handler(
+    root_dir: Path,
+    no_cache: bool,
+    enable_sab: bool,
+    enable_cors: bool,
+    use_color: bool,
+    log_file: Optional[Path],
+):
+    class GameHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(root_dir), **kwargs)
+
+        def end_headers(self):
+            if no_cache:
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                self.send_header("Pragma", "no-cache")
+            if enable_sab:
+                # Required by browsers for SharedArrayBuffer / multi-threaded WASM
+                self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+                self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+            if enable_cors:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            super().end_headers()
+
+        def guess_type(self, path):
+            ctype = super().guess_type(path)
+            lower = path.lower()
+            if lower.endswith(".wasm"):
+                return "application/wasm"
+            if lower.endswith((".data", ".pck", ".mem")):
+                return "application/octet-stream"
+            return ctype
+
+        def log_message(self, format, *args):
+            msg = format % args
+            status_match = re.search(r'"\s+(\d{3})\s+', msg)
+            status_code = status_match.group(1) if status_match else ""
+
+            line = f"{self.address_string()} - - [{self.log_date_time_string()}] {msg}"
+
+            if log_file is not None:
+                try:
+                    with log_file.open("a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+                except OSError:
+                    pass
+
+            if use_color and status_code:
+                if status_code.startswith("2"):
+                    color = "\033[32m"  # green
+                elif status_code.startswith("3"):
+                    color = "\033[36m"  # cyan
+                elif status_code.startswith("4"):
+                    color = "\033[33m"  # yellow
+                elif status_code.startswith("5"):
+                    color = "\033[31m"  # red
+                else:
+                    color = ""
+                reset = "\033[0m" if color else ""
+                line = re.sub(
+                    r'("\s+)(\d{3})(\s+)',
+                    rf"\1{color}\2{reset}\3",
+                    line,
+                    count=1,
+                )
+
+            print(line, flush=True)
+
+    return GameHTTPRequestHandler
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Serve a local HTML game on <folder>.localhost and open it in your browser.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  %(prog)s\n"
+            "  %(prog)s ~/games/my-platformer\n"
+            "  %(prog)s ~/games/rpg -p 9000 --entry play.html\n"
+            "  %(prog)s --sab --no-cache"
+        ),
+    )
+    parser.add_argument(
+        "directory",
+        nargs="?",
+        default=".",
+        help="Game directory to serve (default: current directory)",
+    )
+    parser.add_argument(
+        "-p",
+        "--port",
+        type=int,
+        default=8000,
+        help="Preferred starting port (default: 8000; auto-increments if busy)",
+    )
+    parser.add_argument(
+        "--entry",
+        default="index.html",
+        help="Entry HTML file to open (default: index.html)",
+    )
+    parser.add_argument(
+        "--bind",
+        default="127.0.0.1",
+        help="Bind address (default: 127.0.0.1; use 0.0.0.0 for LAN access)",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically launch the browser",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable browser caching (enabled by default for faster game loading)",
+    )
+    parser.add_argument(
+        "--sab",
+        action="store_true",
+        help="Add COOP/COEP headers for SharedArrayBuffer / threaded WASM games",
+    )
+    parser.add_argument(
+        "--cors",
+        action="store_true",
+        help="Add permissive CORS headers (Access-Control-Allow-Origin: *)",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors in server logs",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="Also append access logs to a file",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    target_dir = Path(args.directory).expanduser().resolve()
+
+    if not target_dir.is_dir():
+        print(f"Error: Directory not found: {target_dir}", file=sys.stderr)
+        return 1
+
+    entry_path = target_dir / args.entry
+    if not entry_path.is_file():
+        print(
+            f"Warning: '{args.entry}' not found in {target_dir}. Serving directory root instead.",
+            file=sys.stderr,
+        )
+        url_path = ""
+    else:
+        url_path = f"/{quote(args.entry)}"
+
+    connect_host = "127.0.0.1" if args.bind == "0.0.0.0" else args.bind
+    port = find_free_port(args.bind, args.port)
+    subdomain = sanitize_subdomain(target_dir.name)
+    url = f"http://{subdomain}.localhost:{port}{url_path}"
+
+    use_color = not args.no_color and sys.stdout.isatty()
+    handler_cls = make_handler(
+        root_dir=target_dir,
+        no_cache=args.no_cache,
+        enable_sab=args.sab,
+        enable_cors=args.cors,
+        use_color=use_color,
+        log_file=args.log_file,
+    )
+
+    httpd = ThreadingHTTPServer((args.bind, port), handler_cls)
+    shutdown_triggered = threading.Event()
+
+    def handle_signal(signum, _frame):
+        if not shutdown_triggered.is_set():
+            shutdown_triggered.set()
+            sig_name = signal.Signals(signum).name
+            print(f"\nReceived {sig_name}. Shutting down server...", flush=True)
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, handle_signal)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, handle_signal)
+
+    print(f"Folder : {target_dir}")
+    print(f"URL    : {url}")
+    print(f"Bind   : {args.bind}:{port}")
+    if args.no_cache:
+        print("Cache  : disabled (no-store)")
+    if args.sab:
+        print("Headers: COOP/COEP enabled (SharedArrayBuffer)")
+    if args.cors:
+        print("Headers: CORS enabled (*)")
+    print("Stop   : Press Ctrl+C or close this terminal window")
+    print("-" * 56, flush=True)
+
+    if not args.no_open:
+        def launch_when_ready():
+            if wait_until_listening(connect_host, port):
+                open_browser(url)
+
+        threading.Thread(target=launch_when_ready, daemon=True).start()
+
+    try:
+        httpd.serve_forever(poll_interval=0.2)
+    finally:
+        httpd.server_close()
+        print("Server stopped.", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
