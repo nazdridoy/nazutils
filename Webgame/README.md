@@ -46,6 +46,7 @@ Ensure you have Python 3.8+ installed. No external packages are required (standa
 | | `--no-cache` | Send `Cache-Control: no-store` (caching is enabled by default) | `False` |
 | | `--sab` | Add `COOP`/`COEP` headers for `SharedArrayBuffer` / threaded WASM | `False` |
 | | `--cors` | Add permissive CORS header (`Access-Control-Allow-Origin: *`) | `False` |
+| `-i` | `--case-insensitive` | Resolve request paths case-insensitively | `False` |
 | | `--no-color` | Disable ANSI colors in server logs | `False` |
 | | `--log-file` | Also append access logs to a file | `None` |
 | | `--version` | Show program version and exit | - |
@@ -67,6 +68,9 @@ Ensure you have Python 3.8+ installed. No external packages are required (standa
 
 # Disable browser caching while actively editing files
 ./webgame --no-cache
+
+# Serve a Windows-authored game with mismatched filename casing
+./webgame -i
 
 # Log requests to a file without opening a browser
 ./webgame --no-open --log-file /tmp/webgame.log

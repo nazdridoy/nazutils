@@ -11,6 +11,7 @@ Run  ./webgame --help  for full usage.
 """
 import argparse
 import http.server
+import os
 import re
 import signal
 import socket
@@ -71,17 +72,63 @@ def open_browser(url: str) -> None:
         print("Note: 'xdg-open' not found; open the URL above manually.", file=sys.stderr)
 
 
+def resolve_case_insensitive(root_dir: Path, target: str) -> str:
+    """Resolve a path under root_dir using case-insensitive matching per segment."""
+    target_path = Path(target)
+    if target_path.exists():
+        return target
+
+    try:
+        rel = target_path.relative_to(root_dir)
+    except ValueError:
+        return target
+
+    current = root_dir
+    for part in rel.parts:
+        candidate = current / part
+        if candidate.exists():
+            current = candidate
+            continue
+
+        if not current.is_dir():
+            return target
+
+        part_folded = part.casefold()
+        match = None
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.name.casefold() == part_folded:
+                        match = current / entry.name
+                        break
+        except OSError:
+            return target
+
+        if match is None:
+            return target
+        current = match
+
+    return str(current)
+
+
 def make_handler(
     root_dir: Path,
     no_cache: bool,
     enable_sab: bool,
     enable_cors: bool,
+    case_insensitive: bool,
     use_color: bool,
     log_file: Optional[Path],
 ):
     class GameHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(root_dir), **kwargs)
+
+        def translate_path(self, path):
+            resolved = super().translate_path(path)
+            if case_insensitive:
+                return resolve_case_insensitive(root_dir, resolved)
+            return resolved
 
         def end_headers(self):
             if no_cache:
@@ -198,6 +245,12 @@ def parse_args() -> argparse.Namespace:
         help="Add permissive CORS headers (Access-Control-Allow-Origin: *)",
     )
     parser.add_argument(
+        "-i",
+        "--case-insensitive",
+        action="store_true",
+        help="Resolve request paths case-insensitively (for Windows-authored games)",
+    )
+    parser.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI colors in server logs",
@@ -245,6 +298,7 @@ def main() -> int:
         no_cache=args.no_cache,
         enable_sab=args.sab,
         enable_cors=args.cors,
+        case_insensitive=args.case_insensitive,
         use_color=use_color,
         log_file=args.log_file,
     )
@@ -273,6 +327,8 @@ def main() -> int:
         print("Headers: COOP/COEP enabled (SharedArrayBuffer)")
     if args.cors:
         print("Headers: CORS enabled (*)")
+    if args.case_insensitive:
+        print("Paths  : case-insensitive matching enabled")
     print("Stop   : Press Ctrl+C or close this terminal window")
     print("-" * 56, flush=True)
 
