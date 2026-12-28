@@ -1,0 +1,1704 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 nazDridoy
+# SPDX-License-Identifier: MIT
+"""
+epub2md
+================================
+Converts EPUB files (EPUB 2 and EPUB 3) into a directory of per-chapter
+Markdown files with the linked Table of Contents merged into the title
+file, prev/next navigation, cross-chapter link rewriting, and optional
+image extraction.
+
+Run  ./epub2md --help  for full usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import posixpath
+import re
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+VERSION = "1.0.0"
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Metadata:
+    title: str = ""
+    authors: List[str] = field(default_factory=list)
+    language: str = ""
+    publisher: str = ""
+    date: str = ""
+    description: str = ""
+    identifier: str = ""
+
+
+@dataclass
+class ManifestItem:
+    id: str
+    href: str          # raw href from OPF
+    zip_path: str      # normalized POSIX path inside the zip archive
+    media_type: str
+    properties: Set[str] = field(default_factory=set)
+
+
+@dataclass
+class TocEntry:
+    title: str
+    zip_path: str      # normalized POSIX path inside the zip archive (empty if fragment-only)
+    fragment: str      # fragment id without leading '#'
+    level: int = 0     # 0 = top level
+
+
+@dataclass
+class HeadingRecord:
+    level: int
+    text: str
+    slug: str
+    zip_path: str
+    source_ids: List[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# XML / path helpers
+# ---------------------------------------------------------------------------
+
+def local_name(tag: str) -> str:
+    """Return the tag name without any XML namespace prefix."""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def find_child(elem: ET.Element, name: str) -> Optional[ET.Element]:
+    for child in elem:
+        if local_name(child.tag) == name:
+            return child
+    return None
+
+
+def find_children(elem: ET.Element, name: str) -> List[ET.Element]:
+    return [child for child in elem if local_name(child.tag) == name]
+
+
+def iter_descendants(elem: ET.Element, name: str):
+    for node in elem.iter():
+        if local_name(node.tag) == name:
+            yield node
+
+
+def resolve_zip_path(base_dir: str, href: str) -> Tuple[str, str]:
+    """Resolve a relative href inside an EPUB zip archive.
+
+    Returns (normalized_zip_path, fragment).
+    """
+    parsed = urllib.parse.urlsplit(href)
+    if parsed.scheme in ("http", "https", "mailto", "tel", "data"):
+        return "", ""
+    path_part = urllib.parse.unquote(parsed.path)
+    fragment = urllib.parse.unquote(parsed.fragment)
+    if not path_part:
+        return "", fragment
+    if path_part.startswith("/"):
+        joined = posixpath.normpath(path_part.lstrip("/"))
+    else:
+        joined = posixpath.normpath(posixpath.join(base_dir, path_part))
+    if joined == ".":
+        joined = ""
+    return joined, fragment
+
+
+def normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def slugify(text: str) -> str:
+    """Create a GitHub-flavored Markdown heading slug."""
+    s = text.strip().lower()
+    # Remove HTML tags or markdown formatting markers if any slipped in
+    s = re.sub(r"<[^>]+>", "", s)
+    s = re.sub(r"[`*_~]+", "", s)
+    # Keep unicode word chars, spaces, and hyphens
+    s = re.sub(r"[^\w\s-]", "", s, flags=re.UNICODE)
+    s = re.sub(r"[\s_]+", "-", s)
+    s = re.sub(r"-{2,}", "-", s)
+    return s.strip("-") or "section"
+
+
+class SlugGenerator:
+    """Generates unique GitHub-style anchors, appending -1, -2, ... on collisions."""
+
+    def __init__(self) -> None:
+        self._counts: Dict[str, int] = {}
+        self._used: Set[str] = set()
+
+    def register(self, text: str) -> str:
+        base = slugify(text)
+        if base not in self._used:
+            self._used.add(base)
+            self._counts[base] = 1
+            return base
+        idx = self._counts.get(base, 1)
+        while f"{base}-{idx}" in self._used:
+            idx += 1
+        slug = f"{base}-{idx}"
+        self._used.add(slug)
+        self._counts[base] = idx + 1
+        return slug
+
+    def reserve(self, slug: str) -> str:
+        return self.register(slug)
+
+
+# ---------------------------------------------------------------------------
+# EPUB reader (container.xml, OPF, EPUB3 nav, EPUB2 NCX)
+# ---------------------------------------------------------------------------
+
+class EpubReader:
+    def __init__(self, epub_path: Path) -> None:
+        self.epub_path = epub_path
+        self.zf = zipfile.ZipFile(epub_path, "r")
+        self._name_map: Dict[str, str] = {
+            info.filename: info.filename for info in self.zf.infolist()
+        }
+        # Case-insensitive fallback lookup
+        self._lower_map: Dict[str, str] = {
+            info.filename.lower(): info.filename for info in self.zf.infolist()
+        }
+
+        self.opf_path = self._find_opf_path()
+        self.opf_dir = posixpath.dirname(self.opf_path)
+        self.metadata = Metadata()
+        self.manifest: Dict[str, ManifestItem] = {}
+        self.manifest_by_path: Dict[str, ManifestItem] = {}
+        self.spine: List[ManifestItem] = []
+        self.toc_ncx_id: Optional[str] = None
+        self.nav_item: Optional[ManifestItem] = None
+
+        self._parse_opf()
+
+    def close(self) -> None:
+        self.zf.close()
+
+    def __enter__(self) -> "EpubReader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _actual_name(self, zip_path: str) -> Optional[str]:
+        if zip_path in self._name_map:
+            return self._name_map[zip_path]
+        return self._lower_map.get(zip_path.lower())
+
+    def read_bytes(self, zip_path: str) -> bytes:
+        actual = self._actual_name(zip_path)
+        if actual is None:
+            raise FileNotFoundError(f"Missing archive member: {zip_path}")
+        return self.zf.read(actual)
+
+    def read_text(self, zip_path: str) -> str:
+        raw = self.read_bytes(zip_path)
+        # Try UTF-8 (with BOM support), then latin-1 fallback
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return raw.decode("latin-1")
+
+    def exists(self, zip_path: str) -> bool:
+        return self._actual_name(zip_path) is not None
+
+    def _find_opf_path(self) -> str:
+        container_xml = self.read_text("META-INF/container.xml")
+        root = ET.fromstring(container_xml)
+        for rootfile in iter_descendants(root, "rootfile"):
+            full_path = rootfile.attrib.get("full-path")
+            if full_path:
+                return posixpath.normpath(urllib.parse.unquote(full_path))
+        raise ValueError("Could not find OPF rootfile in META-INF/container.xml")
+
+    def _parse_opf(self) -> None:
+        opf_xml = self.read_text(self.opf_path)
+        root = ET.fromstring(opf_xml)
+
+        # Metadata
+        meta_el = find_child(root, "metadata")
+        if meta_el is not None:
+            for child in meta_el:
+                tag = local_name(child.tag)
+                text = normalize_ws("".join(child.itertext()))
+                if not text:
+                    continue
+                if tag == "title" and not self.metadata.title:
+                    self.metadata.title = text
+                elif tag == "creator":
+                    self.metadata.authors.append(text)
+                elif tag == "language" and not self.metadata.language:
+                    self.metadata.language = text
+                elif tag == "publisher" and not self.metadata.publisher:
+                    self.metadata.publisher = text
+                elif tag == "date" and not self.metadata.date:
+                    self.metadata.date = text
+                elif tag == "description" and not self.metadata.description:
+                    self.metadata.description = text
+                elif tag == "identifier" and not self.metadata.identifier:
+                    self.metadata.identifier = text
+
+        # Manifest
+        manifest_el = find_child(root, "manifest")
+        if manifest_el is not None:
+            for item_el in find_children(manifest_el, "item"):
+                item_id = item_el.attrib.get("id", "")
+                href = item_el.attrib.get("href", "")
+                media_type = item_el.attrib.get("media-type", "")
+                props = set(item_el.attrib.get("properties", "").split())
+                zip_path, _ = resolve_zip_path(self.opf_dir, href)
+                item = ManifestItem(
+                    id=item_id,
+                    href=href,
+                    zip_path=zip_path,
+                    media_type=media_type,
+                    properties=props,
+                )
+                if item_id:
+                    self.manifest[item_id] = item
+                if zip_path:
+                    self.manifest_by_path[zip_path] = item
+                if "nav" in props and self.nav_item is None:
+                    self.nav_item = item
+
+        # Spine
+        spine_el = find_child(root, "spine")
+        if spine_el is not None:
+            self.toc_ncx_id = spine_el.attrib.get("toc")
+            for itemref in find_children(spine_el, "itemref"):
+                idref = itemref.attrib.get("idref", "")
+                linear = itemref.attrib.get("linear", "yes").lower()
+                if linear == "no":
+                    continue
+                item = self.manifest.get(idref)
+                if item is not None:
+                    self.spine.append(item)
+
+    def parse_toc(self) -> List[TocEntry]:
+        """Parse Table of Contents from EPUB 3 nav document, falling back to EPUB 2 NCX."""
+        entries: List[TocEntry] = []
+
+        if self.nav_item and self.exists(self.nav_item.zip_path):
+            entries = self._parse_nav_toc(self.nav_item.zip_path)
+
+        if not entries:
+            ncx_item = None
+            if self.toc_ncx_id and self.toc_ncx_id in self.manifest:
+                ncx_item = self.manifest[self.toc_ncx_id]
+            else:
+                for item in self.manifest.values():
+                    if item.media_type == "application/x-dtbncx+xml":
+                        ncx_item = item
+                        break
+            if ncx_item and self.exists(ncx_item.zip_path):
+                entries = self._parse_ncx_toc(ncx_item.zip_path)
+
+        return entries
+
+    def _parse_nav_toc(self, nav_zip_path: str) -> List[TocEntry]:
+        nav_dir = posixpath.dirname(nav_zip_path)
+        nav_text = self.read_text(nav_zip_path)
+        try:
+            root = ET.fromstring(nav_text)
+        except ET.ParseError:
+            return self._parse_nav_toc_html(nav_text, nav_dir)
+
+        toc_nav: Optional[ET.Element] = None
+        for nav_el in iter_descendants(root, "nav"):
+            epub_type = ""
+            for k, v in nav_el.attrib.items():
+                if local_name(k) == "type":
+                    epub_type = v
+                    break
+            if "toc" in epub_type.split() or nav_el.attrib.get("role") == "doc-toc":
+                toc_nav = nav_el
+                break
+
+        if toc_nav is None:
+            for nav_el in iter_descendants(root, "nav"):
+                if find_child(nav_el, "ol") is not None:
+                    toc_nav = nav_el
+                    break
+
+        if toc_nav is None:
+            return []
+
+        entries: List[TocEntry] = []
+
+        def walk_ol(ol_el: ET.Element, level: int) -> None:
+            for li_el in find_children(ol_el, "li"):
+                a_el = find_child(li_el, "a")
+                title = ""
+                href = ""
+                if a_el is not None:
+                    title = normalize_ws("".join(a_el.itertext()))
+                    href = a_el.attrib.get("href", "")
+                else:
+                    span_el = find_child(li_el, "span")
+                    if span_el is not None:
+                        title = normalize_ws("".join(span_el.itertext()))
+
+                zip_path, fragment = resolve_zip_path(nav_dir, href) if href else ("", "")
+                if title and (zip_path or fragment):
+                    entries.append(TocEntry(title=title, zip_path=zip_path, fragment=fragment, level=level))
+
+                for sub_ol in find_children(li_el, "ol"):
+                    walk_ol(sub_ol, level + 1)
+
+        ol_el = find_child(toc_nav, "ol")
+        if ol_el is not None:
+            walk_ol(ol_el, 0)
+        return entries
+
+    def _parse_nav_toc_html(self, nav_text: str, nav_dir: str) -> List[TocEntry]:
+        """Fallback HTMLParser-based parser for non-strict EPUB 3 nav documents."""
+        class _NavParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__(convert_charrefs=True)
+                self.in_toc_nav = False
+                self.nav_depth = 0
+                self.ol_depth = 0
+                self.in_a = False
+                self.href = ""
+                self.buf: List[str] = []
+                self.entries: List[TocEntry] = []
+
+            def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+                t = tag.lower()
+                attr_map = {k.lower(): (v or "") for k, v in attrs}
+                if t == "nav":
+                    etype = attr_map.get("epub:type", "")
+                    role = attr_map.get("role", "")
+                    if "toc" in etype.split() or role == "doc-toc":
+                        self.in_toc_nav = True
+                        self.nav_depth = 1
+                    elif self.in_toc_nav:
+                        self.nav_depth += 1
+                elif self.in_toc_nav:
+                    if t == "ol":
+                        self.ol_depth += 1
+                    elif t == "a":
+                        self.in_a = True
+                        self.href = attr_map.get("href", "")
+                        self.buf = []
+
+            def handle_endtag(self, tag: str) -> None:
+                t = tag.lower()
+                if t == "nav" and self.in_toc_nav:
+                    self.nav_depth -= 1
+                    if self.nav_depth <= 0:
+                        self.in_toc_nav = False
+                elif self.in_toc_nav:
+                    if t == "ol" and self.ol_depth > 0:
+                        self.ol_depth -= 1
+                    elif t == "a" and self.in_a:
+                        title = normalize_ws("".join(self.buf))
+                        zip_path, fragment = resolve_zip_path(nav_dir, self.href)
+                        if title and (zip_path or fragment):
+                            self.entries.append(
+                                TocEntry(
+                                    title=title,
+                                    zip_path=zip_path,
+                                    fragment=fragment,
+                                    level=max(0, self.ol_depth - 1),
+                                )
+                            )
+                        self.in_a = False
+                        self.buf = []
+
+            def handle_data(self, data: str) -> None:
+                if self.in_a:
+                    self.buf.append(data)
+
+        p = _NavParser()
+        p.feed(nav_text)
+        return p.entries
+
+    def _parse_ncx_toc(self, ncx_zip_path: str) -> List[TocEntry]:
+        ncx_dir = posixpath.dirname(ncx_zip_path)
+        ncx_xml = self.read_text(ncx_zip_path)
+        root = ET.fromstring(ncx_xml)
+        nav_map = find_child(root, "navMap")
+        if nav_map is None:
+            return []
+
+        entries: List[TocEntry] = []
+
+        def walk_nav_points(parent: ET.Element, level: int) -> None:
+            for np in find_children(parent, "navPoint"):
+                title = ""
+                nav_label = find_child(np, "navLabel")
+                if nav_label is not None:
+                    text_el = find_child(nav_label, "text")
+                    if text_el is not None:
+                        title = normalize_ws("".join(text_el.itertext()))
+
+                content_el = find_child(np, "content")
+                src = content_el.attrib.get("src", "") if content_el is not None else ""
+                zip_path, fragment = resolve_zip_path(ncx_dir, src) if src else ("", "")
+
+                if title and (zip_path or fragment):
+                    entries.append(TocEntry(title=title, zip_path=zip_path, fragment=fragment, level=level))
+
+                walk_nav_points(np, level + 1)
+
+        walk_nav_points(nav_map, 0)
+        return entries
+
+
+# ---------------------------------------------------------------------------
+# HTML / XHTML -> Markdown converter
+# ---------------------------------------------------------------------------
+
+IGNORED_TAGS = {"head", "script", "style", "noscript", "title"}
+BLOCK_TAGS = {
+    "p", "div", "section", "article", "main", "header", "footer", "aside",
+    "nav", "figure", "figcaption", "address", "h1", "h2", "h3", "h4", "h5",
+    "h6", "blockquote", "pre", "ul", "ol", "li", "table", "hr", "dl", "dt", "dd",
+}
+VOID_TAGS = {"br", "hr", "img", "meta", "link", "input", "col", "source"}
+
+
+class HtmlToMarkdownConverter(HTMLParser):
+    """Converts a single EPUB XHTML/HTML chapter into clean Markdown."""
+
+    def __init__(
+        self,
+        zip_path: str,
+        slug_gen: SlugGenerator,
+        toc_fragment_targets: Set[str],
+        heading_shift: int = 0,
+        image_resolver=None,
+    ) -> None:
+        super().__init__(convert_charrefs=True)
+        self.zip_path = zip_path
+        self.zip_dir = posixpath.dirname(zip_path)
+        self.slug_gen = slug_gen
+        self.toc_fragment_targets = toc_fragment_targets
+        self.heading_shift = heading_shift
+        self.image_resolver = image_resolver
+
+        # Output blocks (each entry is a markdown chunk)
+        self.output: List[str] = []
+
+        # Heading & anchor tracking for ToC linking and internal links
+        self.headings: List[HeadingRecord] = []
+        self.id_to_anchor: Dict[str, str] = {}
+        self.pending_ids: List[str] = []  # IDs opened on container tags before next content/heading
+
+        # State stacks
+        self._ignore_depth = 0
+        self._tag_stack: List[str] = []
+        self._in_pre = False
+        self._pre_lang = ""
+        self._pre_buf: List[str] = []
+        self._in_code = False
+
+        # Inline buffer for current block (p, h1..h6, li, dt, dd, figcaption)
+        self._inline_buf: List[str] = []
+        self._in_heading_level = 0
+        self._heading_ids: List[str] = []
+        self._in_para = False
+        self._blockquote_depth = 0
+
+        # Lists
+        self._list_stack: List[Dict[str, object]] = []  # {"type": "ul"|"ol", "index": int}
+        self._in_li_depth = 0
+
+        # Links
+        self._link_stack: List[Dict[str, object]] = []  # {"href": str, "buf_idx": int}
+        self.internal_link_placeholders: List[Tuple[str, str, str]] = []  # (token, target_zip, frag)
+
+        # Tables
+        self._in_table = False
+        self._table_rows: List[List[str]] = []
+        self._current_row: Optional[List[str]] = None
+        self._in_cell = False
+        self._cell_buf: List[str] = []
+        self._table_header_row_count = 0
+        self._in_thead = False
+
+    def _emit_block(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        if self._blockquote_depth > 0:
+            prefix = "> " * self._blockquote_depth
+            lines = cleaned.splitlines()
+            quoted = "\n".join(f"{prefix}{line}".rstrip() if line.strip() else prefix.rstrip() for line in lines)
+            self.output.append(quoted)
+        else:
+            self.output.append(cleaned)
+
+    def _flush_inline(self) -> None:
+        raw = "".join(self._inline_buf)
+        self._inline_buf = []
+        if not raw.strip():
+            return
+
+        # Clean up whitespace on each line while preserving explicit breaks
+        lines = raw.split("\n")
+        cleaned_lines = [re.sub(r"[ \t]+", " ", line).strip() for line in lines]
+        text = "\n".join(cleaned_lines).strip()
+        if not text:
+            return
+
+        # Collapse accidental triple+ spaces / empty bold/italic markers
+        text = re.sub(r"\*\*\s*\*\*", "", text)
+        text = re.sub(r"(?<!\*)\*\s*\*(?!\*)", "", text)
+        text = text.strip()
+        if not text:
+            return
+
+        if self._in_heading_level > 0:
+            level = min(6, max(1, self._in_heading_level + self.heading_shift))
+            heading_text = normalize_ws(text.replace("\n", " "))
+            # Strip markdown links inside heading text for cleaner slug
+            slug_source = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading_text)
+            slug = self.slug_gen.register(slug_source)
+            rec = HeadingRecord(
+                level=level,
+                text=heading_text,
+                slug=slug,
+                zip_path=self.zip_path,
+                source_ids=list(self._heading_ids),
+            )
+            self.headings.append(rec)
+            for sid in self._heading_ids:
+                self.id_to_anchor[sid] = slug
+            # Any container IDs opened just before this heading also point here
+            for pid in self.pending_ids:
+                self.id_to_anchor.setdefault(pid, slug)
+            self.pending_ids.clear()
+            self._heading_ids = []
+            self._emit_block(f"{'#' * level} {heading_text}")
+            return
+
+        # Non-heading block: bind any pending IDs that are ToC targets to an explicit anchor
+        anchor_prefix = ""
+        if self.pending_ids:
+            emitted_anchor = None
+            for pid in self.pending_ids:
+                if pid in self.toc_fragment_targets:
+                    if emitted_anchor is None:
+                        emitted_anchor = self.slug_gen.register(pid)
+                        anchor_prefix += f'<a id="{emitted_anchor}"></a>\n\n'
+                    self.id_to_anchor[pid] = emitted_anchor
+            self.pending_ids.clear()
+
+        if self._list_stack and self._in_li_depth > 0:
+            indent = "  " * (len(self._list_stack) - 1)
+            top = self._list_stack[-1]
+            if top["type"] == "ol":
+                idx = int(top["index"])
+                bullet = f"{idx}. "
+                top["index"] = idx + 1
+            else:
+                bullet = "- "
+            sublines = text.splitlines()
+            first = f"{indent}{bullet}{sublines[0]}"
+            rest = [f"{indent}{' ' * len(bullet)}{line}" for line in sublines[1:]]
+            self.output.append(anchor_prefix + "\n".join([first] + rest))
+        else:
+            self._emit_block(anchor_prefix + text)
+
+    def _current_target_buf(self) -> List[str]:
+        if self._in_cell:
+            return self._cell_buf
+        return self._inline_buf
+
+    def _append_text(self, text: str) -> None:
+        self._current_target_buf().append(text)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if t in IGNORED_TAGS:
+            self._ignore_depth += 1
+            return
+        if self._ignore_depth > 0:
+            return
+
+        # Track element ID for anchors / cross-references
+        elem_id = attr_map.get("id") or attr_map.get("xml:id") or ""
+        if elem_id:
+            if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                self._heading_ids.append(elem_id)
+            else:
+                self.pending_ids.append(elem_id)
+
+        if t not in VOID_TAGS:
+            self._tag_stack.append(t)
+
+        # Preformatted code blocks
+        if t == "pre":
+            self._flush_inline()
+            self._in_pre = True
+            self._pre_lang = ""
+            self._pre_buf = []
+            cls = attr_map.get("class", "")
+            m = re.search(r"(?:language|lang)-([a-zA-Z0-9_+-]+)", cls)
+            if m:
+                self._pre_lang = m.group(1)
+            return
+
+        if self._in_pre:
+            if t == "code" and not self._pre_lang:
+                cls = attr_map.get("class", "")
+                m = re.search(r"(?:language|lang)-([a-zA-Z0-9_+-]+)", cls)
+                if m:
+                    self._pre_lang = m.group(1)
+            return
+
+        # Headings
+        if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._flush_inline()
+            self._in_heading_level = int(t[1])
+            if elem_id:
+                # already added above
+                pass
+            return
+
+        # Paragraphs & block containers
+        if t == "p":
+            self._flush_inline()
+            self._in_para = True
+            return
+
+        if t == "blockquote":
+            self._flush_inline()
+            self._blockquote_depth += 1
+            return
+
+        if t == "hr":
+            self._flush_inline()
+            self._emit_block("---")
+            return
+
+        if t == "br":
+            if self._in_cell:
+                self._cell_buf.append(" ")
+            else:
+                self._inline_buf.append("\n")
+            return
+
+        # Lists
+        if t in {"ul", "ol"}:
+            self._flush_inline()
+            start = 1
+            if t == "ol" and attr_map.get("start", "").isdigit():
+                start = int(attr_map["start"])
+            self._list_stack.append({"type": t, "index": start})
+            return
+
+        if t == "li":
+            self._flush_inline()
+            self._in_li_depth += 1
+            return
+
+        # Tables
+        if t == "table":
+            self._flush_inline()
+            self._in_table = True
+            self._table_rows = []
+            self._table_header_row_count = 0
+            return
+
+        if self._in_table:
+            if t == "thead":
+                self._in_thead = True
+                return
+            if t == "tr":
+                self._current_row = []
+                return
+            if t in {"th", "td"}:
+                self._in_cell = True
+                self._cell_buf = []
+                return
+
+        # Inline formatting
+        if t in {"strong", "b"}:
+            self._append_text("**")
+        elif t in {"em", "i", "cite", "dfn"}:
+            self._append_text("*")
+        elif t in {"del", "s", "strike"}:
+            self._append_text("~~")
+        elif t == "code":
+            self._in_code = True
+            self._append_text("`")
+        elif t == "sup":
+            self._append_text("<sup>")
+        elif t == "sub":
+            self._append_text("<sub>")
+        elif t == "a":
+            href = attr_map.get("href", "").strip()
+            if href:
+                buf = self._current_target_buf()
+                self._link_stack.append({"href": href, "target_buf": buf, "start_len": len(buf)})
+                buf.append("[")
+        elif t == "image":
+            # SVG <image xlink:href="..."> or SVG 2 <image href="..."> (common for EPUB covers)
+            src = (attr_map.get("xlink:href") or attr_map.get("href") or "").strip()
+            alt = normalize_ws(attr_map.get("alt") or attr_map.get("aria-label") or "Image")
+            if src:
+                if self.image_resolver is not None:
+                    resolved = self.image_resolver(self.zip_dir, src)
+                    if resolved:
+                        self._append_text(f"![{alt}]({resolved})")
+                elif src.startswith(("http://", "https://")):
+                    self._append_text(f"![{alt}]({src})")
+        elif t == "img":
+            src = attr_map.get("src", "").strip()
+            alt = normalize_ws(attr_map.get("alt", ""))
+            if src:
+                if self.image_resolver is not None:
+                    resolved = self.image_resolver(self.zip_dir, src)
+                    if resolved:
+                        self._append_text(f"![{alt}]({resolved})")
+                else:
+                    # Keep reference only if it's an external URL
+                    if src.startswith(("http://", "https://")):
+                        self._append_text(f"![{alt}]({src})")
+        elif t in BLOCK_TAGS:
+            self._flush_inline()
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+
+        if t in IGNORED_TAGS:
+            if self._ignore_depth > 0:
+                self._ignore_depth -= 1
+            return
+        if self._ignore_depth > 0:
+            return
+
+        if t in self._tag_stack:
+            while self._tag_stack and self._tag_stack.pop() != t:
+                pass
+
+        if t == "pre" and self._in_pre:
+            self._in_pre = False
+            code = "".join(self._pre_buf).strip("\n")
+            fence = "```"
+            while fence in code:
+                fence += "`"
+            self._emit_block(f"{fence}{self._pre_lang}\n{code}\n{fence}")
+            self._pre_buf = []
+            self._pre_lang = ""
+            return
+
+        if self._in_pre:
+            return
+
+        if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._flush_inline()
+            self._in_heading_level = 0
+            return
+
+        if t == "p":
+            self._flush_inline()
+            self._in_para = False
+            return
+
+        if t == "blockquote":
+            self._flush_inline()
+            if self._blockquote_depth > 0:
+                self._blockquote_depth -= 1
+            return
+
+        if t == "li":
+            self._flush_inline()
+            if self._in_li_depth > 0:
+                self._in_li_depth -= 1
+            return
+
+        if t in {"ul", "ol"}:
+            self._flush_inline()
+            if self._list_stack:
+                self._list_stack.pop()
+            return
+
+        if self._in_table:
+            if t in {"th", "td"} and self._in_cell:
+                cell_text = normalize_ws("".join(self._cell_buf)).replace("|", r"\|")
+                if self._current_row is not None:
+                    self._current_row.append(cell_text)
+                self._in_cell = False
+                self._cell_buf = []
+                return
+            if t == "tr" and self._current_row is not None:
+                if any(cell.strip() for cell in self._current_row):
+                    self._table_rows.append(self._current_row)
+                    if self._in_thead:
+                        self._table_header_row_count += 1
+                self._current_row = None
+                return
+            if t == "thead":
+                self._in_thead = False
+                return
+            if t == "table":
+                self._in_table = False
+                self._emit_table()
+                return
+
+        if t in {"strong", "b"}:
+            self._append_text("**")
+        elif t in {"em", "i", "cite", "dfn"}:
+            self._append_text("*")
+        elif t in {"del", "s", "strike"}:
+            self._append_text("~~")
+        elif t == "code":
+            self._in_code = False
+            self._append_text("`")
+        elif t == "sup":
+            self._append_text("</sup>")
+        elif t == "sub":
+            self._append_text("</sub>")
+        elif t == "a" and self._link_stack:
+            info = self._link_stack.pop()
+            href = str(info["href"])
+            buf = info["target_buf"]
+            start_len = int(info["start_len"])
+            link_text = "".join(buf[start_len + 1:]).strip()
+            if not link_text:
+                # Drop empty anchor brackets
+                del buf[start_len:]
+                return
+            parsed = urllib.parse.urlsplit(href)
+            if parsed.scheme in ("http", "https", "mailto", "tel"):
+                buf.append(f"]({href})")
+            else:
+                target_zip, frag = resolve_zip_path(self.zip_dir, href)
+                if not target_zip:
+                    target_zip = self.zip_path
+                token = f"__EPUBLINK_{len(self.internal_link_placeholders)}__"
+                self.internal_link_placeholders.append((token, target_zip, frag))
+                buf.append(f"]({token})")
+        elif t in BLOCK_TAGS:
+            self._flush_inline()
+
+    def handle_data(self, data: str) -> None:
+        if self._ignore_depth > 0:
+            return
+        if self._in_pre:
+            self._pre_buf.append(data)
+            return
+        if not self._in_code:
+            data = re.sub(r"[\r\n\t]+", " ", data)
+        self._append_text(data)
+
+    def _emit_table(self) -> None:
+        if not self._table_rows:
+            return
+        col_count = max(len(r) for r in self._table_rows)
+        norm_rows = [r + [""] * (col_count - len(r)) for r in self._table_rows]
+        header = norm_rows[0]
+        body = norm_rows[1:]
+        lines = [
+            "| " + " | ".join(header) + " |",
+            "| " + " | ".join("---" for _ in range(col_count)) + " |",
+        ]
+        for row in body:
+            lines.append("| " + " | ".join(row) + " |")
+        self._emit_block("\n".join(lines))
+        self._table_rows = []
+
+    def finalize(self) -> str:
+        self._flush_inline()
+        # Any leftover pending IDs that are ToC targets (e.g., empty anchor div at end)
+        for pid in self.pending_ids:
+            if pid in self.toc_fragment_targets and pid not in self.id_to_anchor:
+                slug = self.slug_gen.register(pid)
+                self.id_to_anchor[pid] = slug
+                self.output.append(f'<a id="{slug}"></a>')
+        self.pending_ids.clear()
+        return "\n\n".join(self.output).strip()
+
+
+# ---------------------------------------------------------------------------
+# High-level EPUB -> Markdown orchestration
+# ---------------------------------------------------------------------------
+
+def _yaml_escape(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def build_frontmatter(meta: Metadata) -> str:
+    lines = ["---"]
+    if meta.title:
+        lines.append(f"title: {_yaml_escape(meta.title)}")
+    if meta.authors:
+        if len(meta.authors) == 1:
+            lines.append(f"author: {_yaml_escape(meta.authors[0])}")
+        else:
+            lines.append("authors:")
+            for a in meta.authors:
+                lines.append(f"  - {_yaml_escape(a)}")
+    if meta.language:
+        lines.append(f"language: {_yaml_escape(meta.language)}")
+    if meta.publisher:
+        lines.append(f"publisher: {_yaml_escape(meta.publisher)}")
+    if meta.date:
+        lines.append(f"date: {_yaml_escape(meta.date)}")
+    if meta.identifier:
+        lines.append(f"identifier: {_yaml_escape(meta.identifier)}")
+    lines.append("---")
+    return "\n".join(lines)
+
+
+def _format_toc_markdown(
+    toc_entries: List[Tuple[str, str, int]],
+    toc_title: str,
+) -> str:
+    if not toc_entries:
+        return ""
+    lines = [f"## {toc_title}", ""]
+    for title, target, level in toc_entries:
+        indent = "  " * level
+        safe_title = title.replace("[", r"\[").replace("]", r"\]")
+        lines.append(f"{indent}- [{safe_title}]({target})")
+    return "\n".join(lines)
+
+
+def _chapter_filename(index: int, total: int, title_or_stem: str) -> str:
+    width = max(2, len(str(total)))
+    slug = slugify(title_or_stem)[:60].strip("-") or "chapter"
+    return f"{index:0{width}d}-{slug}.md"
+
+
+def _build_chapter_frontmatter(
+    book_title: str,
+    meta: Metadata,
+    chapter_title: str,
+    chapter_num: int,
+) -> str:
+    lines = ["---"]
+    if chapter_title:
+        lines.append(f"title: {_yaml_escape(chapter_title)}")
+    if book_title:
+        lines.append(f"book: {_yaml_escape(book_title)}")
+    lines.append(f"chapter: {chapter_num}")
+    if meta.authors:
+        if len(meta.authors) == 1:
+            lines.append(f"author: {_yaml_escape(meta.authors[0])}")
+        else:
+            lines.append("authors:")
+            for a in meta.authors:
+                lines.append(f"  - {_yaml_escape(a)}")
+    if meta.language:
+        lines.append(f"language: {_yaml_escape(meta.language)}")
+    lines.append("---")
+    return "\n".join(lines)
+
+
+def _make_nav_bar(
+    prev_link: Optional[Tuple[str, str]],
+    toc_target: Optional[str],
+    toc_title: str,
+    next_link: Optional[Tuple[str, str]],
+) -> str:
+    parts: List[str] = []
+    if prev_link:
+        prev_label, prev_file = prev_link
+        parts.append(f"[← {prev_label}]({prev_file})")
+    if toc_target:
+        parts.append(f"[{toc_title}]({toc_target})")
+    if next_link:
+        next_label, next_file = next_link
+        parts.append(f"[{next_label} →]({next_file})")
+    return " | ".join(parts)
+
+
+def convert_epub_to_directory(
+    epub_path: Path,
+    output_dir: Path,
+    *,
+    extract_images: bool = False,
+    images_dir: Optional[Path] = None,
+    index_name: Optional[str] = None,
+    toc_title: str = "Table of Contents",
+    include_frontmatter: bool = False,
+    include_nav: bool = True,
+    shift_headings: int = 0,
+    title_override: Optional[str] = None,
+) -> Dict[str, int]:
+    """Export an EPUB into a directory with one Markdown file per chapter and a linked ToC.
+
+    When index_name is None (default), the linked ToC is merged directly into the
+    first/title file instead of creating a separate README.md.
+    """
+    stats = {
+        "chapters": 0,
+        "headings": 0,
+        "toc_entries": 0,
+        "images_extracted": 0,
+        "links_resolved": 0,
+    }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with EpubReader(epub_path) as reader:
+        meta = reader.metadata
+        book_title = title_override or meta.title or epub_path.stem
+        raw_toc = reader.parse_toc()
+
+        # Collect fragment IDs referenced by the ToC per zip path
+        toc_fragments_by_path: Dict[str, Set[str]] = {}
+        first_toc_title_by_path: Dict[str, str] = {}
+        for entry in raw_toc:
+            if entry.zip_path:
+                if entry.zip_path not in first_toc_title_by_path:
+                    first_toc_title_by_path[entry.zip_path] = entry.title
+                if entry.fragment:
+                    toc_fragments_by_path.setdefault(entry.zip_path, set()).add(entry.fragment)
+
+        # Prepare image extractor if requested
+        extracted_map: Dict[str, str] = {}
+        target_images_dir: Optional[Path] = None
+        rel_images_prefix = ""
+        if extract_images:
+            target_images_dir = images_dir if images_dir is not None else (output_dir / "images")
+            target_images_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                rel_images_prefix = target_images_dir.resolve().relative_to(
+                    output_dir.resolve()
+                ).as_posix()
+            except ValueError:
+                rel_images_prefix = target_images_dir.as_posix()
+
+        def resolve_image(base_dir: str, src: str) -> str:
+            if src.startswith(("http://", "https://")):
+                return src
+            img_zip_path, _ = resolve_zip_path(base_dir, src)
+            if not img_zip_path or not reader.exists(img_zip_path):
+                return ""
+            if img_zip_path in extracted_map:
+                return extracted_map[img_zip_path]
+            assert target_images_dir is not None
+            data = reader.read_bytes(img_zip_path)
+            filename = Path(img_zip_path).name
+            dest = target_images_dir / filename
+            stem, suffix = dest.stem, dest.suffix
+            counter = 1
+            while dest.exists() and dest.read_bytes() != data:
+                dest = target_images_dir / f"{stem}_{counter}{suffix}"
+                counter += 1
+            if not dest.exists():
+                dest.write_bytes(data)
+            rel_path = posixpath.join(rel_images_prefix, dest.name) if rel_images_prefix else dest.name
+            extracted_map[img_zip_path] = rel_path
+            stats["images_extracted"] += 1
+            return rel_path
+
+        # Convert each spine file with its own per-file SlugGenerator so anchors stay clean
+        chapters: List[Dict[str, object]] = []
+        file_by_zip: Dict[str, str] = {}
+        first_heading_by_path: Dict[str, str] = {}
+        id_anchor_by_path: Dict[str, Dict[str, str]] = {}
+        all_headings: List[HeadingRecord] = []
+
+        for item in reader.spine:
+            if not reader.exists(item.zip_path):
+                continue
+            if item.media_type and not (
+                "html" in item.media_type or "xml" in item.media_type
+            ):
+                continue
+
+            chapter_slug_gen = SlugGenerator()
+            raw_html = reader.read_text(item.zip_path)
+            converter = HtmlToMarkdownConverter(
+                zip_path=item.zip_path,
+                slug_gen=chapter_slug_gen,
+                toc_fragment_targets=toc_fragments_by_path.get(item.zip_path, set()),
+                heading_shift=shift_headings,
+                image_resolver=resolve_image if extract_images else None,
+            )
+            converter.feed(raw_html)
+            md_body = converter.finalize()
+            if not md_body:
+                continue
+
+            id_anchor_by_path[item.zip_path] = converter.id_to_anchor
+            all_headings.extend(converter.headings)
+
+            if converter.headings:
+                chapter_title = converter.headings[0].text
+                first_heading_by_path[item.zip_path] = converter.headings[0].slug
+            elif item.zip_path in first_toc_title_by_path:
+                chapter_title = first_toc_title_by_path[item.zip_path]
+                synth_slug = chapter_slug_gen.register(chapter_title)
+                md_body = f"# {chapter_title}\n\n{md_body}"
+                first_heading_by_path[item.zip_path] = synth_slug
+                all_headings.append(
+                    HeadingRecord(level=1, text=chapter_title, slug=synth_slug, zip_path=item.zip_path)
+                )
+            elif re.fullmatch(r"!\[[^\]]*\]\([^)]+\)", md_body.strip()):
+                # Image-only cover page (e.g. SVG cover wrapper)
+                chapter_title = "Cover"
+                md_body = md_body.replace("![Image](", "![Cover](")
+            else:
+                chapter_title = Path(item.zip_path).stem
+
+            chapters.append(
+                {
+                    "zip_path": item.zip_path,
+                    "title": chapter_title,
+                    "markdown": md_body,
+                    "headings": converter.headings,
+                    "placeholders": converter.internal_link_placeholders,
+                }
+            )
+
+        total_chapters = len(chapters)
+        stats["chapters"] = total_chapters
+        stats["headings"] = len(all_headings)
+
+        # Assign output filenames
+        for idx, ch in enumerate(chapters, start=1):
+            filename = _chapter_filename(idx, total_chapters, str(ch["title"]))
+            ch["filename"] = filename
+            file_by_zip[str(ch["zip_path"])] = filename
+
+        # Determine where the linked ToC lives:
+        # - If index_name is given, write a separate index file.
+        # - Otherwise (default), merge the ToC into the first chapter with a real
+        #   heading (skipping an image-only cover page like 01-cover.md).
+        merge_into_title = (index_name is None) and total_chapters > 0
+        title_idx = 0
+        if merge_into_title:
+            for i, ch in enumerate(chapters):
+                if ch["headings"]:
+                    title_idx = i
+                    break
+        title_file = str(chapters[title_idx]["filename"]) if merge_into_title else ""
+        toc_anchor = slugify(toc_title)
+        fallback_toc_file = index_name if index_name else title_file
+        fallback_toc_link = (
+            f"{title_file}#{toc_anchor}" if merge_into_title else (index_name or "")
+        )
+
+        # Build linked ToC entries
+        resolved_toc: List[Tuple[str, str, int]] = []
+        if raw_toc:
+            min_level = min(e.level for e in raw_toc)
+            for entry in raw_toc:
+                target_file = file_by_zip.get(entry.zip_path, "")
+                if not target_file:
+                    continue
+                id_map = id_anchor_by_path.get(entry.zip_path, {})
+                target_anchor = id_map.get(entry.fragment, "") if entry.fragment else ""
+                first_anchor = first_heading_by_path.get(entry.zip_path, "")
+                if merge_into_title and target_file == title_file:
+                    target = f"#{target_anchor or first_anchor}"
+                elif target_anchor and target_anchor != first_anchor:
+                    target = f"{target_file}#{target_anchor}"
+                else:
+                    target = target_file
+                resolved_toc.append((entry.title, target, entry.level - min_level))
+
+        if not resolved_toc:
+            for ch in chapters:
+                ch_file = str(ch["filename"])
+                ch_headings: List[HeadingRecord] = ch["headings"]  # type: ignore[assignment]
+                if merge_into_title and ch_file == title_file:
+                    first_anchor = first_heading_by_path.get(str(ch["zip_path"]), "")
+                    if first_anchor:
+                        resolved_toc.append((str(ch["title"]), f"#{first_anchor}", 0))
+                else:
+                    resolved_toc.append((str(ch["title"]), ch_file, 0))
+                if len(ch_headings) > 1:
+                    min_lvl = ch_headings[0].level
+                    for h in ch_headings[1:]:
+                        if h.level <= min_lvl + 2:
+                            prefix = "" if (merge_into_title and ch_file == title_file) else ch_file
+                            resolved_toc.append((h.text, f"{prefix}#{h.slug}", max(1, h.level - min_lvl)))
+
+        stats["toc_entries"] = len(resolved_toc)
+        toc_md = _format_toc_markdown(resolved_toc, toc_title)
+
+        # Write each chapter file with resolved internal links and optional nav bar
+        for idx, ch in enumerate(chapters):
+            ch_file = str(ch["filename"])
+            ch_title = str(ch["title"])
+            body_md = str(ch["markdown"])
+            is_merged_title = merge_into_title and idx == title_idx
+
+            for token, target_zip, frag in ch["placeholders"]:  # type: ignore[union-attr]
+                target_file = file_by_zip.get(target_zip, "")
+                id_map = id_anchor_by_path.get(target_zip, {})
+                target_anchor = id_map.get(frag, "") if frag else ""
+                if not target_anchor and frag:
+                    target_anchor = first_heading_by_path.get(target_zip, "")
+
+                if target_file == ch_file and target_anchor:
+                    body_md = body_md.replace(token, f"#{target_anchor}")
+                    stats["links_resolved"] += 1
+                elif target_file:
+                    if target_anchor and target_anchor != first_heading_by_path.get(target_zip, ""):
+                        body_md = body_md.replace(token, f"{target_file}#{target_anchor}")
+                    else:
+                        body_md = body_md.replace(token, target_file)
+                    stats["links_resolved"] += 1
+                else:
+                    body_md = body_md.replace(token, fallback_toc_file)
+
+            parts: List[str] = []
+            if include_frontmatter:
+                if is_merged_title:
+                    parts.append(build_frontmatter(meta))
+                else:
+                    parts.append(_build_chapter_frontmatter(book_title, meta, ch_title, idx + 1))
+
+            parts.append(body_md)
+
+            if is_merged_title and toc_md:
+                parts.append(toc_md)
+
+            if include_nav:
+                prev_info = (
+                    (str(chapters[idx - 1]["title"]), str(chapters[idx - 1]["filename"]))
+                    if idx > 0
+                    else None
+                )
+                next_info = (
+                    (str(chapters[idx + 1]["title"]), str(chapters[idx + 1]["filename"]))
+                    if idx + 1 < total_chapters
+                    else None
+                )
+                nav_toc_target = None if is_merged_title else (fallback_toc_link or None)
+                nav_bar = _make_nav_bar(prev_info, nav_toc_target, toc_title, next_info)
+                if nav_bar:
+                    parts.append(f"---\n\n{nav_bar}")
+
+            (output_dir / ch_file).write_text("\n\n".join(parts).strip() + "\n", encoding="utf-8")
+
+        # Write separate index file only when explicitly requested via --index-name
+        if index_name:
+            index_parts: List[str] = []
+            if include_frontmatter:
+                index_parts.append(build_frontmatter(meta))
+
+            header_lines = [f"# {book_title}"]
+            if meta.authors:
+                header_lines.append("")
+                header_lines.append(f"**Author:** {', '.join(meta.authors)}")
+            if meta.publisher or meta.date:
+                info_bits = [b for b in (meta.publisher, meta.date) if b]
+                header_lines.append(f"**Published:** {' — '.join(info_bits)}")
+            index_parts.append("\n".join(header_lines))
+
+            if toc_md:
+                index_parts.append(toc_md)
+
+            (output_dir / index_name).write_text("\n\n".join(index_parts).strip() + "\n", encoding="utf-8")
+
+    return stats
+
+
+def convert_epub_to_markdown(
+    epub_path: Path,
+    output_path: Optional[Path] = None,
+    *,
+    extract_images: bool = False,
+    images_dir: Optional[Path] = None,
+    toc_title: str = "Table of Contents",
+    include_frontmatter: bool = False,
+    shift_headings: int = 0,
+    title_override: Optional[str] = None,
+    chapter_separator: str = "\n\n---\n\n",
+) -> Tuple[str, Dict[str, int]]:
+    """Convert an EPUB file to Markdown text and return (markdown, stats)."""
+    stats = {
+        "chapters": 0,
+        "headings": 0,
+        "toc_entries": 0,
+        "images_extracted": 0,
+        "links_resolved": 0,
+    }
+
+    with EpubReader(epub_path) as reader:
+        meta = reader.metadata
+        book_title = title_override or meta.title or epub_path.stem
+
+        raw_toc = reader.parse_toc()
+
+        # Collect fragment IDs referenced by the ToC per zip path
+        toc_fragments_by_path: Dict[str, Set[str]] = {}
+        for entry in raw_toc:
+            if entry.zip_path and entry.fragment:
+                toc_fragments_by_path.setdefault(entry.zip_path, set()).add(entry.fragment)
+
+        # Prepare image extractor if requested
+        extracted_map: Dict[str, str] = {}
+        target_images_dir: Optional[Path] = None
+        rel_images_prefix = ""
+        if extract_images:
+            if images_dir is not None:
+                target_images_dir = images_dir
+            elif output_path is not None:
+                target_images_dir = output_path.parent / f"{output_path.stem}_images"
+            else:
+                target_images_dir = epub_path.parent / f"{epub_path.stem}_images"
+            target_images_dir.mkdir(parents=True, exist_ok=True)
+            if output_path is not None:
+                try:
+                    rel_images_prefix = target_images_dir.resolve().relative_to(
+                        output_path.resolve().parent
+                    ).as_posix()
+                except ValueError:
+                    rel_images_prefix = target_images_dir.as_posix()
+            else:
+                rel_images_prefix = target_images_dir.name
+
+        def resolve_image(base_dir: str, src: str) -> str:
+            if src.startswith(("http://", "https://")):
+                return src
+            img_zip_path, _ = resolve_zip_path(base_dir, src)
+            if not img_zip_path or not reader.exists(img_zip_path):
+                return ""
+            if img_zip_path in extracted_map:
+                return extracted_map[img_zip_path]
+            assert target_images_dir is not None
+            data = reader.read_bytes(img_zip_path)
+            filename = Path(img_zip_path).name
+            # Ensure unique filename in output folder
+            dest = target_images_dir / filename
+            stem, suffix = dest.stem, dest.suffix
+            counter = 1
+            while dest.exists() and dest.read_bytes() != data:
+                dest = target_images_dir / f"{stem}_{counter}{suffix}"
+                counter += 1
+            if not dest.exists():
+                dest.write_bytes(data)
+            rel_path = posixpath.join(rel_images_prefix, dest.name) if rel_images_prefix else dest.name
+            extracted_map[img_zip_path] = rel_path
+            stats["images_extracted"] += 1
+            return rel_path
+
+        slug_gen = SlugGenerator()
+        # Reserve title and ToC heading slugs first so chapter anchors never collide
+        slug_gen.reserve(book_title)
+        toc_heading_slug = slug_gen.reserve(toc_title)
+
+        # Convert each spine XHTML/HTML document
+        chapter_sections: List[Dict[str, object]] = []
+        first_heading_by_path: Dict[str, str] = {}
+        id_anchor_by_path: Dict[str, Dict[str, str]] = {}
+        all_headings: List[HeadingRecord] = []
+        all_link_placeholders: List[Tuple[str, str, str]] = []
+
+        # Map zip_path -> first ToC title (in case a spine file has no headings)
+        first_toc_title_by_path: Dict[str, str] = {}
+        for entry in raw_toc:
+            if entry.zip_path and entry.zip_path not in first_toc_title_by_path:
+                first_toc_title_by_path[entry.zip_path] = entry.title
+
+        for item in reader.spine:
+            if not reader.exists(item.zip_path):
+                continue
+            if item.media_type and not (
+                "html" in item.media_type or "xml" in item.media_type
+            ):
+                continue
+
+            raw_html = reader.read_text(item.zip_path)
+            converter = HtmlToMarkdownConverter(
+                zip_path=item.zip_path,
+                slug_gen=slug_gen,
+                toc_fragment_targets=toc_fragments_by_path.get(item.zip_path, set()),
+                heading_shift=shift_headings,
+                image_resolver=resolve_image if extract_images else None,
+            )
+            converter.feed(raw_html)
+            md_body = converter.finalize()
+            if not md_body:
+                continue
+
+            # Remember anchors
+            id_anchor_by_path[item.zip_path] = converter.id_to_anchor
+            all_headings.extend(converter.headings)
+            all_link_placeholders.extend(converter.internal_link_placeholders)
+
+            fallback_anchor = ""
+            if converter.headings:
+                first_heading_by_path[item.zip_path] = converter.headings[0].slug
+                fallback_anchor = converter.headings[0].slug
+            elif item.zip_path in first_toc_title_by_path:
+                # Section has no heading tag; insert a clean anchor so ToC links always work
+                synth_title = first_toc_title_by_path[item.zip_path]
+                synth_slug = slug_gen.register(synth_title)
+                md_body = f"## {synth_title}\n\n{md_body}"
+                first_heading_by_path[item.zip_path] = synth_slug
+                fallback_anchor = synth_slug
+                all_headings.append(
+                    HeadingRecord(level=2, text=synth_title, slug=synth_slug, zip_path=item.zip_path)
+                )
+
+            chapter_sections.append(
+                {
+                    "zip_path": item.zip_path,
+                    "markdown": md_body,
+                    "anchor": fallback_anchor,
+                }
+            )
+            stats["chapters"] += 1
+
+        # Build resolved ToC entries: (title, anchor, level)
+        resolved_toc: List[Tuple[str, str, int]] = []
+        if raw_toc:
+            # Normalize minimum level to 0
+            min_level = min(e.level for e in raw_toc)
+            for entry in raw_toc:
+                target_anchor = ""
+                if entry.zip_path:
+                    id_map = id_anchor_by_path.get(entry.zip_path, {})
+                    if entry.fragment and entry.fragment in id_map:
+                        target_anchor = id_map[entry.fragment]
+                    elif entry.zip_path in first_heading_by_path:
+                        target_anchor = first_heading_by_path[entry.zip_path]
+                elif entry.fragment:
+                    # Search all files for fragment
+                    for id_map in id_anchor_by_path.values():
+                        if entry.fragment in id_map:
+                            target_anchor = id_map[entry.fragment]
+                            break
+
+                if target_anchor:
+                    resolved_toc.append((entry.title, target_anchor, entry.level - min_level))
+
+        # Fallback: generate ToC from extracted headings if EPUB had no usable ToC
+        if not resolved_toc and all_headings:
+            min_lvl = min(h.level for h in all_headings)
+            for h in all_headings:
+                if h.level <= min_lvl + 2:
+                    resolved_toc.append((h.text, h.slug, h.level - min_lvl))
+
+        stats["headings"] = len(all_headings)
+        stats["toc_entries"] = len(resolved_toc)
+
+        # Join chapter Markdown and resolve internal link placeholders
+        body_md = chapter_separator.join(str(sec["markdown"]) for sec in chapter_sections)
+        for token, target_zip, frag in all_link_placeholders:
+            target_anchor = ""
+            id_map = id_anchor_by_path.get(target_zip, {})
+            if frag and frag in id_map:
+                target_anchor = id_map[frag]
+            elif target_zip in first_heading_by_path:
+                target_anchor = first_heading_by_path[target_zip]
+
+            if target_anchor:
+                body_md = body_md.replace(token, f"#{target_anchor}")
+                stats["links_resolved"] += 1
+            else:
+                body_md = body_md.replace(token, f"#{toc_heading_slug}")
+
+        # Assemble final document
+        parts: List[str] = []
+        if include_frontmatter:
+            parts.append(build_frontmatter(meta))
+
+        header_lines = [f"# {book_title}"]
+        if meta.authors:
+            header_lines.append("")
+            header_lines.append(f"**Author:** {', '.join(meta.authors)}")
+        if meta.publisher or meta.date:
+            info_bits = [b for b in (meta.publisher, meta.date) if b]
+            header_lines.append(f"**Published:** {' — '.join(info_bits)}")
+        parts.append("\n".join(header_lines))
+
+        toc_md = _format_toc_markdown([(t, f"#{a}", lvl) for t, a, lvl in resolved_toc], toc_title)
+        if toc_md:
+            parts.append(toc_md)
+
+        if body_md:
+            parts.append("---\n\n" + body_md)
+
+        full_md = "\n\n".join(parts).strip() + "\n"
+        return full_md, stats
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "%(prog)s: Convert EPUB files (EPUB 2 and EPUB 3) into a directory of\n"
+            "per-chapter Markdown files with the linked Table of Contents merged into\n"
+            "the title file, prev/next navigation, and rewritten cross-chapter links.\n"
+            "\n"
+            "Uses only the Python standard library."
+        ),
+        epilog=(
+            "examples:\n"
+            "  %(prog)s book.epub\n"
+            "      Export chapters into ./book/ with the ToC inside the title file.\n"
+            "\n"
+            "  %(prog)s book.epub -o notes/book --frontmatter -i\n"
+            "      Export to notes/book/ with YAML frontmatter and extracted images.\n"
+            "\n"
+            "  %(prog)s book.epub --index-name README.md --no-nav\n"
+            "      Write the ToC to a separate README.md and omit prev/next footers.\n"
+            "\n"
+            "  %(prog)s book.epub --single-file -o book.md\n"
+            "      Combine the entire EPUB into a single Markdown file instead."
+        ),
+    )
+
+    parser.add_argument(
+        "input",
+        type=Path,
+        metavar="INPUT",
+        help="path to the input .epub file",
+    )
+    parser.add_argument(
+        "output",
+        type=Path,
+        nargs="?",
+        metavar="OUTPUT",
+        help="export directory (default: <INPUT_STEM>/) or .md file with --single-file",
+    )
+
+    output_group = parser.add_argument_group("output options")
+    output_group.add_argument(
+        "-o", "--output-path",
+        dest="output_opt",
+        type=Path,
+        metavar="PATH",
+        help="explicit export directory (or .md file with --single-file)",
+    )
+    output_group.add_argument(
+        "--single-file",
+        action="store_true",
+        help="export all chapters into a single combined Markdown file",
+    )
+    output_group.add_argument(
+        "--index-name",
+        default=None,
+        metavar="NAME",
+        help="write ToC to a separate index file (e.g. README.md) instead of merging into the title file",
+    )
+    output_group.add_argument(
+        "-i", "--extract-images",
+        action="store_true",
+        help="extract embedded images and link them in Markdown",
+    )
+    output_group.add_argument(
+        "--images-dir",
+        type=Path,
+        metavar="DIR",
+        help="directory for extracted images (implies --extract-images)",
+    )
+
+    content_group = parser.add_argument_group("content options")
+    content_group.add_argument(
+        "--frontmatter",
+        action="store_true",
+        help="prepend YAML frontmatter with book/chapter metadata",
+    )
+    content_group.add_argument(
+        "--no-nav",
+        action="store_true",
+        help="omit prev/next/ToC navigation footer from chapter files",
+    )
+    content_group.add_argument(
+        "--toc-title",
+        default="Table of Contents",
+        metavar="TITLE",
+        help='heading text for the generated ToC (default: "%(default)s")',
+    )
+    content_group.add_argument(
+        "--shift-headings",
+        type=int,
+        default=0,
+        metavar="N",
+        help="shift chapter heading levels by N, e.g. 1 turns h1 into h2 (default: %(default)s)",
+    )
+    content_group.add_argument(
+        "--title",
+        default=None,
+        metavar="TITLE",
+        help="override the book title from EPUB metadata",
+    )
+
+    general_group = parser.add_argument_group("general options")
+    general_group.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+
+    args = parser.parse_args(argv)
+
+    input_path: Path = args.input
+    if not input_path.is_file():
+        print(f"Error: Input file not found: {input_path}", file=sys.stderr)
+        return 1
+
+    extract_images = args.extract_images or (args.images_dir is not None)
+
+    if args.single_file:
+        output_path: Path = args.output_opt or args.output or input_path.with_suffix(".md")
+        markdown, stats = convert_epub_to_markdown(
+            input_path,
+            output_path,
+            extract_images=extract_images,
+            images_dir=args.images_dir,
+            toc_title=args.toc_title,
+            include_frontmatter=args.frontmatter,
+            shift_headings=args.shift_headings,
+            title_override=args.title,
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(markdown, encoding="utf-8")
+        print(
+            f"Converted '{input_path.name}' -> '{output_path}' "
+            f"({stats['chapters']} chapters, {stats['toc_entries']} ToC entries, "
+            f"{stats['headings']} headings, {stats['images_extracted']} images, "
+            f"{stats['links_resolved']} internal links resolved)."
+        )
+    else:
+        output_dir: Path = args.output_opt or args.output or input_path.with_suffix("")
+        stats = convert_epub_to_directory(
+            input_path,
+            output_dir,
+            extract_images=extract_images,
+            images_dir=args.images_dir,
+            index_name=args.index_name,
+            toc_title=args.toc_title,
+            include_frontmatter=args.frontmatter,
+            include_nav=not args.no_nav,
+            shift_headings=args.shift_headings,
+            title_override=args.title,
+        )
+        index_label = f" + {args.index_name}" if args.index_name else " (ToC merged into title file)"
+        print(
+            f"Exported '{input_path.name}' -> '{output_dir}/' "
+            f"({stats['chapters']} chapter files{index_label}, "
+            f"{stats['toc_entries']} ToC entries, {stats['headings']} headings, "
+            f"{stats['images_extracted']} images, {stats['links_resolved']} links resolved)."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
