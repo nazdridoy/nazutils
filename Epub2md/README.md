@@ -74,3 +74,14 @@ Ensure you have Python 3.8+ installed. No external packages are required (standa
 # Shift chapter headings down one level and override the book title
 ./epub2md book.epub --shift-headings 1 --title "My Book"
 ```
+
+---
+
+## Companion Tool
+
+Pair `epub2md` with [`mdweb`](../Mdweb) to read the exported Markdown chapters in a styled local web reader with a sidebar, themes, and keyboard navigation:
+
+```bash
+./epub2md book.epub -o book -i
+../Mdweb/mdweb book
+```

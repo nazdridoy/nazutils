@@ -20,6 +20,7 @@ Each utility is self-contained in its own directory with a dedicated `README.md`
 | **`qemu-top`** | [`Qemutop/`](./Qemutop) | Python | htop-style live resource monitor for QEMU/KVM virtual machines discovering VMs directly from `/proc`. |
 | **`webgame`** | [`Webgame/`](./Webgame) | Python | Local HTTP server for HTML/JS/WASM games on `<folder>.localhost` with live logs and auto browser launch. |
 | **`epub2md`** | [`Epub2md/`](./Epub2md) | Python | Converts EPUB 2/3 files into per-chapter Markdown with linked ToC, prev/next navigation, and optional image extraction. |
+| **`mdweb`** | [`Mdweb/`](./Mdweb) | Python | Serves a Markdown file or directory as a styled web reader on `<name>.localhost` with themes, sidebar, and keyboard navigation. |
 | **`renpy-flow-map`** | [`Renpyflowmap/`](./Renpyflowmap) | Ren'Py | Real-time console tracing and flow mapping for Ren'Py visual novels (scenes, choices, branches, variables). |
 | **`renpy-choice-tracker`** | [`Renpychoicetracker/`](./Renpychoicetracker) | Ren'Py | Marks seen and unseen choices in Ren'Py visual novels with `[*]` and `[ ]` across playthroughs. |
 | **`base64imgbank`** | [`Base64imgbank/`](./Base64imgbank) | Bash | Extracts inline base64 images from Markdown files to a separate image bank note, replacing them with clean Obsidian-style backlinks. |
