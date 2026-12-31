@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 nazDridoy
+# SPDX-License-Identifier: MIT
+"""
+faugus-runner
+================================
+Lightweight CLI utility to run a game or an arbitrary Windows tool
+(e.g. mod converters like divine.exe) inside an existing Faugus
+Launcher Proton/Wine prefix using umu-run.
+
+Run  ./faugus-runner --help  for full usage.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import sys
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+
+FAUGUS_DIR = DATA_HOME / "faugus-launcher"
+FAUGUS_CFG_DIR = CONFIG_HOME / "faugus-launcher"
+GAMES_JSON = FAUGUS_DIR / "games.json"
+CONFIG_JSON = FAUGUS_CFG_DIR / "config.json"
+ENVAR_JSON = FAUGUS_CFG_DIR / "envar.json"
+UMU_RUN = FAUGUS_DIR / "umu-run"
+
+COMPAT_DIRS = (
+    DATA_HOME / "Steam/compatibilitytools.d",
+    Path.home() / ".steam/root/compatibilitytools.d",
+    Path("/usr/share/steam/compatibilitytools.d"),
+)
+UMU_RUNTIMES = {"umu-steamrt4", "umu-sniper", "umu-soldier", "umu-scout", "umu-host"}
+SYSTEM_CACHYOS = Path("/usr/share/steam/compatibilitytools.d/proton-cachyos")
+
+
+def load_json(path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Warning: failed to read {path}: {exc}", file=sys.stderr)
+        return default
+
+
+def resolve_proton(entry, config):
+    proton = entry.get("proton") or entry.get("runner") or ""
+    if proton == "Default":
+        proton = config.get("default-runner") or ""
+    if not proton or proton == "Default":
+        return ""
+    if proton in UMU_RUNTIMES:
+        return proton
+    if proton == "Proton-CachyOS (System)" and SYSTEM_CACHYOS.exists():
+        return str(SYSTEM_CACHYOS)
+
+    candidate = Path(os.path.expandvars(os.path.expanduser(proton)))
+    if candidate.is_absolute():
+        return str(candidate)
+
+    for base in COMPAT_DIRS:
+        tool = base / proton
+        if (tool / "toolmanifest.vdf").exists():
+            return str(tool)
+
+    # Fall back to the first matching directory even if toolmanifest.vdf isn't present yet.
+    for base in COMPAT_DIRS:
+        tool = base / proton
+        if tool.exists():
+            return str(tool)
+
+    return str(COMPAT_DIRS[0] / proton)
+
+
+def find_umu_run():
+    if UMU_RUN.exists():
+        return str(UMU_RUN)
+    return shutil.which("umu-run") or str(UMU_RUN)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run a Faugus game or an arbitrary Windows executable inside a "
+            "game's Proton/Wine prefix using umu-run."
+        ),
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  ./%(prog)s --list\n"
+            "  ./%(prog)s bg3 --dry-run -- -continueGame\n"
+            "  ./%(prog)s bg3 --exe /path/to/ConverterApp.exe --dry-run\n"
+            "  ./%(prog)s bg3 --exe /path/to/divine.exe -- -g bg3 -a create-package\n"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List game IDs, titles, and prefixes from games.json and exit.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved environment, command, and working directory without running.",
+    )
+    parser.add_argument(
+        "--exe",
+        metavar="PATH",
+        help=(
+            "Run this executable inside the game's prefix (skips mangohud, "
+            "gamemode, game launch wrappers, and keeps the current working directory)."
+        ),
+    )
+    parser.add_argument("gameid", nargs="?", help="Game ID defined in Faugus games.json.")
+    return parser
+
+
+def main():
+    raw_argv = sys.argv[1:]
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        before_sep, after_sep = raw_argv[:sep], raw_argv[sep + 1 :]
+    else:
+        before_sep, after_sep = raw_argv, []
+
+    parser = build_parser()
+    args = parser.parse_args(before_sep)
+    extra_args = after_sep
+
+    games = load_json(GAMES_JSON, [])
+    if not isinstance(games, list):
+        print(f"Error: unexpected format in {GAMES_JSON}", file=sys.stderr)
+        return 1
+
+    if args.list:
+        if not games:
+            print(f"No games found in {GAMES_JSON}")
+            return 0
+        for g in games:
+            gid = g.get("gameid", "")
+            title = g.get("title", "")
+            prefix = g.get("prefix", "")
+            print(f"{gid}\t{title}\t{prefix}")
+        return 0
+
+    if not args.gameid:
+        parser.print_usage(sys.stderr)
+        return 1
+
+    entry = next((g for g in games if g.get("gameid") == args.gameid), None)
+    if not entry:
+        print(f"Game ID '{args.gameid}' not found in {GAMES_JSON}", file=sys.stderr)
+        return 1
+
+    config = load_json(CONFIG_JSON, {})
+    if not isinstance(config, dict):
+        config = {}
+
+    global_env = load_json(ENVAR_JSON, {})
+    if not isinstance(global_env, dict):
+        global_env = {}
+
+    tool_mode = bool(args.exe)
+    exe = Path(os.path.expandvars(os.path.expanduser(args.exe if tool_mode else entry["path"])))
+    prefix = os.path.expandvars(
+        os.path.expanduser(entry.get("prefix") or str(Path.home() / "Faugus" / args.gameid))
+    )
+
+    launch_env = {str(k): str(v) for k, v in global_env.items()}
+    launch_env.update(
+        {
+            "FAUGUSID": args.gameid,
+            "LOG_DIR": args.gameid,
+            "UMU_CONTAINER_NSENTER": "1",
+            "UMU_USE_STEAM": "1",
+            "WINEPREFIX": prefix,
+        }
+    )
+
+    for key, path in (
+        ("PROTON_BATTLEYE_RUNTIME", FAUGUS_DIR / "components/be"),
+        ("PROTON_EAC_RUNTIME", FAUGUS_DIR / "components/eac"),
+        ("PROTON_VOICE_FILES", FAUGUS_DIR / "voices"),
+    ):
+        if path.exists():
+            launch_env[key] = str(path)
+
+    protonpath = resolve_proton(entry, config)
+    if protonpath:
+        launch_env["PROTONPATH"] = protonpath
+
+    # Extract KEY=VALUE env vars and wrappers from launch_arguments.
+    wrappers = []
+    for tok in shlex.split(entry.get("launch_arguments", "")):
+        if "=" in tok and not tok.startswith("-"):
+            k, v = tok.split("=", 1)
+            launch_env[k] = v
+        elif not tool_mode:
+            wrappers.append(tok)
+
+    if not tool_mode:
+        if entry.get("icon"):
+            launch_env["SPLASHICON"] = entry["icon"]
+        if entry.get("gamemode") and shutil.which("gamemoderun") and "gamemoderun" not in wrappers:
+            wrappers.append("gamemoderun")
+        if entry.get("mangohud") and shutil.which("mangohud") and "mangohud" not in wrappers:
+            wrappers.append("mangohud")
+
+    saved_game_args = [] if tool_mode else shlex.split(entry.get("game_arguments", ""))
+    cmd = wrappers + [find_umu_run(), str(exe)] + saved_game_args + extra_args
+    cwd = Path.cwd() if tool_mode else exe.parent
+
+    print("=== ENVIRONMENT VARIABLES ===")
+    for k in sorted(launch_env):
+        print(f"{k}={launch_env[k]}")
+    print()
+    print("=== UMU-LAUNCHER COMMAND ===")
+    print(shlex.join(cmd))
+    print(flush=True)
+
+    if args.dry_run:
+        print("CWD:", cwd)
+        return 0
+
+    env = os.environ.copy()
+    env.update(launch_env)
+    os.chdir(cwd)
+    os.execvpe(cmd[0], cmd, env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
