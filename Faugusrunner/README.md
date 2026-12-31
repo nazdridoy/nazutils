@@ -24,7 +24,7 @@ ln -s "$(pwd)/Faugusrunner/faugus-runner" ~/.local/bin/faugus-runner
 ./faugus-runner <gameid> [options] [-- extra_args...]
 ```
 
-`faugus-runner`'s own flags (`--exe`, `--dry-run`, `--list`) can be placed **before or after** `<gameid>`. Use `--` before any arguments intended for the target executable (everything before `--` is strictly parsed by `faugus-runner`, so typos fail loudly; everything after `--` is forwarded verbatim).
+`faugus-runner`'s own flags (`--exe`, `--wine`, `--dry-run`, `--list`) can be placed **before or after** `<gameid>`. Use `--` before any arguments intended for the target executable (everything before `--` is strictly parsed by `faugus-runner`, so typos fail loudly; everything after `--` is forwarded verbatim).
 
 ### Options
 
@@ -33,6 +33,7 @@ ln -s "$(pwd)/Faugusrunner/faugus-runner" ~/.local/bin/faugus-runner
 | `--list` | List game IDs, titles, and prefixes from `games.json` and exit. |
 | `--dry-run` | Print resolved environment variables, command, and working directory without executing. |
 | `--exe PATH` | Run an arbitrary executable inside the game's prefix. Skips `game-performance`, `gamemoderun`, `mangohud`, `SPLASHICON`, and saved `game_arguments`, and keeps your current working directory. |
+| `--wine` | Run directly via the resolved Proton's `wine` binary (`files/bin/wine` or `dist/bin/wine`) instead of `umu-run`. Preserves stdout/stderr for Windows CLI tools like `Divine.exe`. |
 | `--version` | Show version number and exit. |
 | `-h`, `--help` | Show help message and exit. |
 
@@ -53,9 +54,9 @@ Preview running a Windows tool inside a game's prefix:
 ./faugus-runner bg3 --exe "/path/to/ConverterApp.exe" --dry-run
 ```
 
-Run a Windows CLI tool (e.g. `divine.exe`) inside a game's prefix from your current directory:
+Run a Windows CLI tool (e.g. `Divine.exe`) directly via Proton's Wine binary so stdout/stderr appear in your terminal:
 ```bash
-./faugus-runner bg3 --exe /path/to/divine.exe -- -g bg3 -a create-package -s ./mod -d ./out.pak
+./faugus-runner bg3 --wine --exe /path/to/Divine.exe -- -g bg3 -a create-package -s ./mod -d ./out.pak
 ```
 
 ## How It Works
@@ -67,8 +68,8 @@ Run a Windows CLI tool (e.g. `divine.exe`) inside a game's prefix from your curr
    - Passes `umu-*` runtime names through as-is.
    - Handles `Proton-CachyOS (System)` and absolute paths.
    - Searches `~/.local/share/Steam/compatibilitytools.d`, `~/.steam/root/compatibilitytools.d`, and `/usr/share/steam/compatibilitytools.d` for `toolmanifest.vdf`.
-4. Only sets optional Faugus runtime env vars (`PROTON_BATTLEYE_RUNTIME`, `PROTON_EAC_RUNTIME`, `PROTON_VOICE_FILES`) when their directories exist.
-5. Prints `=== ENVIRONMENT VARIABLES ===` and `=== UMU-LAUNCHER COMMAND ===`, then replaces itself via `os.execvpe`.
+4. In `umu-run` mode, only sets optional Faugus runtime env vars (`PROTON_BATTLEYE_RUNTIME`, `PROTON_EAC_RUNTIME`, `PROTON_VOICE_FILES`) when their directories exist. With `--wine`, skips `UMU_*` / `PROTON_*` runtime env vars and runs Proton's `wine` binary directly.
+5. Prints `=== ENVIRONMENT VARIABLES ===` and `=== UMU-LAUNCHER COMMAND ===` (or `=== WINE COMMAND ===` with `--wine`), then replaces itself via `os.execvpe`.
 
 ## License
 

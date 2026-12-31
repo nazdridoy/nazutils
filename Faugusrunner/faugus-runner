@@ -85,6 +85,16 @@ def find_umu_run():
     return shutil.which("umu-run") or str(UMU_RUN)
 
 
+def find_wine_bin(protonpath):
+    if protonpath:
+        base = Path(protonpath)
+        for rel in ("files/bin/wine", "dist/bin/wine"):
+            candidate = base / rel
+            if candidate.exists():
+                return str(candidate)
+    return shutil.which("wine")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
@@ -98,7 +108,7 @@ def build_parser():
             "  ./%(prog)s --list\n"
             "  ./%(prog)s bg3 --dry-run -- -continueGame\n"
             "  ./%(prog)s bg3 --exe /path/to/ConverterApp.exe --dry-run\n"
-            "  ./%(prog)s bg3 --exe /path/to/divine.exe -- -g bg3 -a create-package\n"
+            "  ./%(prog)s bg3 --wine --exe /path/to/Divine.exe -- -g bg3 -a create-package\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
@@ -118,6 +128,14 @@ def build_parser():
         help=(
             "Run this executable inside the game's prefix (skips mangohud, "
             "gamemode, game launch wrappers, and keeps the current working directory)."
+        ),
+    )
+    parser.add_argument(
+        "--wine",
+        action="store_true",
+        help=(
+            "Run directly via the resolved Proton's Wine binary instead of umu-run "
+            "(preserves stdout/stderr for Windows CLI tools like Divine.exe)."
         ),
     )
     parser.add_argument("gameid", nargs="?", help="Game ID defined in Faugus games.json.")
@@ -169,34 +187,35 @@ def main():
     if not isinstance(global_env, dict):
         global_env = {}
 
-    tool_mode = bool(args.exe)
-    exe = Path(os.path.expandvars(os.path.expanduser(args.exe if tool_mode else entry["path"])))
+    tool_mode = bool(args.exe) or args.wine
+    exe = Path(os.path.expandvars(os.path.expanduser(args.exe if args.exe else entry["path"])))
     prefix = os.path.expandvars(
         os.path.expanduser(entry.get("prefix") or str(Path.home() / "Faugus" / args.gameid))
     )
 
-    launch_env = {str(k): str(v) for k, v in global_env.items()}
-    launch_env.update(
-        {
-            "FAUGUSID": args.gameid,
-            "LOG_DIR": args.gameid,
-            "UMU_CONTAINER_NSENTER": "1",
-            "UMU_USE_STEAM": "1",
-            "WINEPREFIX": prefix,
-        }
-    )
-
-    for key, path in (
-        ("PROTON_BATTLEYE_RUNTIME", FAUGUS_DIR / "components/be"),
-        ("PROTON_EAC_RUNTIME", FAUGUS_DIR / "components/eac"),
-        ("PROTON_VOICE_FILES", FAUGUS_DIR / "voices"),
-    ):
-        if path.exists():
-            launch_env[key] = str(path)
-
     protonpath = resolve_proton(entry, config)
-    if protonpath:
-        launch_env["PROTONPATH"] = protonpath
+
+    launch_env = {str(k): str(v) for k, v in global_env.items()}
+    launch_env["WINEPREFIX"] = prefix
+
+    if not args.wine:
+        launch_env.update(
+            {
+                "FAUGUSID": args.gameid,
+                "LOG_DIR": args.gameid,
+                "UMU_CONTAINER_NSENTER": "1",
+                "UMU_USE_STEAM": "1",
+            }
+        )
+        for key, path in (
+            ("PROTON_BATTLEYE_RUNTIME", FAUGUS_DIR / "components/be"),
+            ("PROTON_EAC_RUNTIME", FAUGUS_DIR / "components/eac"),
+            ("PROTON_VOICE_FILES", FAUGUS_DIR / "voices"),
+        ):
+            if path.exists():
+                launch_env[key] = str(path)
+        if protonpath:
+            launch_env["PROTONPATH"] = protonpath
 
     # Extract KEY=VALUE env vars and wrappers from launch_arguments.
     wrappers = []
@@ -215,15 +234,25 @@ def main():
         if entry.get("mangohud") and shutil.which("mangohud") and "mangohud" not in wrappers:
             wrappers.append("mangohud")
 
+    if args.wine:
+        runner = find_wine_bin(protonpath)
+        if not runner:
+            print("Error: could not find Proton wine binary or system 'wine'.", file=sys.stderr)
+            return 1
+        cmd_header = "=== WINE COMMAND ==="
+    else:
+        runner = find_umu_run()
+        cmd_header = "=== UMU-LAUNCHER COMMAND ==="
+
     saved_game_args = [] if tool_mode else shlex.split(entry.get("game_arguments", ""))
-    cmd = wrappers + [find_umu_run(), str(exe)] + saved_game_args + extra_args
+    cmd = wrappers + [runner, str(exe)] + saved_game_args + extra_args
     cwd = Path.cwd() if tool_mode else exe.parent
 
     print("=== ENVIRONMENT VARIABLES ===")
     for k in sorted(launch_env):
         print(f"{k}={launch_env[k]}")
     print()
-    print("=== UMU-LAUNCHER COMMAND ===")
+    print(cmd_header)
     print(shlex.join(cmd))
     print(flush=True)
 
